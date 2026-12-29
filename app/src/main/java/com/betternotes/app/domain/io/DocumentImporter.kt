@@ -10,6 +10,8 @@ import com.betternotes.app.domain.model.AnnotationKind
 import com.betternotes.app.domain.model.Note
 import com.betternotes.app.domain.model.NoteBlock
 import com.betternotes.app.domain.model.NoteSourceType
+import com.betternotes.app.domain.model.NoteWebImageMode
+import com.betternotes.app.domain.model.WebImagePastePreference
 import com.betternotes.app.domain.parser.AiSmartPasteParser
 import com.betternotes.app.domain.parser.KeyboardCueDetector
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -33,7 +35,10 @@ class DocumentImporter(private val context: Context) {
         runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
     }
 
-    suspend fun importFromUri(uri: Uri): Note = withContext(Dispatchers.IO) {
+    suspend fun importFromUri(
+        uri: Uri,
+        webImagePastePreference: WebImagePastePreference = WebImagePastePreference.ASK
+    ): Note = withContext(Dispatchers.IO) {
         val fileName = queryDisplayName(uri) ?: "Imported Document"
         val mimeType = context.contentResolver.getType(uri).orEmpty().lowercase()
         val ext = fileName.substringAfterLast('.', "").lowercase()
@@ -43,7 +48,12 @@ class DocumentImporter(private val context: Context) {
             ext == "docx" || mimeType.contains("wordprocessingml") -> importDocx(uri, fileName)
             ext == "doc" || mimeType == "application/msword" ->
                 error("Older .doc files aren't supported yet — save the document as .docx or PDF to open it in BetterNotes.")
-            else -> importMarkdownOrText(uri, fileName, isMarkdown = ext == "md" || ext == "markdown" || mimeType.contains("markdown"))
+            else -> importMarkdownOrText(
+                uri = uri,
+                fileName = fileName,
+                isMarkdown = ext == "md" || ext == "markdown" || mimeType.contains("markdown"),
+                webImagePastePreference = webImagePastePreference
+            )
         }
     }
 
@@ -72,7 +82,12 @@ class DocumentImporter(private val context: Context) {
             )
         }
 
-    private fun importMarkdownOrText(uri: Uri, fileName: String, isMarkdown: Boolean): Note {
+    private fun importMarkdownOrText(
+        uri: Uri,
+        fileName: String,
+        isMarkdown: Boolean,
+        webImagePastePreference: WebImagePastePreference
+    ): Note {
         val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
             it.readText()
         } ?: error("Could not read file contents.")
@@ -84,11 +99,21 @@ class DocumentImporter(private val context: Context) {
             val first = list.firstOrNull()
             if (first is NoteBlock.Heading && first.text == chosenTitle) list.drop(1) else list
         }
+        val imageMode = if (parsed.hasWebImages) {
+            when (webImagePastePreference) {
+                WebImagePastePreference.ASK -> NoteWebImageMode.PENDING
+                WebImagePastePreference.ALWAYS_LOAD -> NoteWebImageMode.SHOW
+                WebImagePastePreference.ALWAYS_HIDE -> NoteWebImageMode.HIDE
+            }
+        } else {
+            NoteWebImageMode.SHOW
+        }
         return Note(
             title = chosenTitle,
             blocks = bodyBlocks.ifEmpty { listOf(NoteBlock.Paragraph()) },
             sourceType = if (isMarkdown || parsed.isRichFormatted) NoteSourceType.MARKDOWN else NoteSourceType.MANUAL,
-            sourceFileName = fileName
+            sourceFileName = fileName,
+            webImageMode = imageMode
         )
     }
 

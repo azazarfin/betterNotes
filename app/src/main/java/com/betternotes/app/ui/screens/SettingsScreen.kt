@@ -52,6 +52,7 @@ import com.betternotes.app.data.local.AppSettings
 import com.betternotes.app.data.repository.SyncStatus
 import com.betternotes.app.domain.model.SyncBackendType
 import com.betternotes.app.domain.model.ThemePreference
+import com.betternotes.app.domain.model.WebImagePastePreference
 import com.betternotes.app.ui.components.EditorialPrimaryButton
 import com.betternotes.app.ui.components.EditorialSecondaryButton
 import com.betternotes.app.ui.theme.EditorialTheme
@@ -67,6 +68,7 @@ fun SettingsScreen(
     accountEmail: String?,
     syncStatus: SyncStatus,
     onSetTheme: (ThemePreference) -> Unit,
+    onSetWebImagePastePreference: (WebImagePastePreference) -> Unit,
     onToggleBiometrics: (Boolean) -> Unit,
     onSyncNow: () -> Unit,
     onLockNow: () -> Unit,
@@ -259,6 +261,40 @@ fun SettingsScreen(
                             onClick = { onSetTheme(ThemePreference.DARK) },
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+
+                // Pasted Web Images Preference Card
+                SettingsSectionCard(title = "Pasted web images") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Choose what happens when pasted AI replies or Markdown notes include web images.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ThemeOptionChip(
+                                label = "Ask each time",
+                                selected = settings.webImagePastePreference == WebImagePastePreference.ASK,
+                                onClick = { onSetWebImagePastePreference(WebImagePastePreference.ASK) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ThemeOptionChip(
+                                label = "Always load",
+                                selected = settings.webImagePastePreference == WebImagePastePreference.ALWAYS_LOAD,
+                                onClick = { onSetWebImagePastePreference(WebImagePastePreference.ALWAYS_LOAD) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ThemeOptionChip(
+                                label = "Always hide",
+                                selected = settings.webImagePastePreference == WebImagePastePreference.ALWAYS_HIDE,
+                                onClick = { onSetWebImagePastePreference(WebImagePastePreference.ALWAYS_HIDE) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
 

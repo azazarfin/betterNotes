@@ -21,7 +21,7 @@ import com.betternotes.app.ui.theme.NewsreaderFontFamily
 object RichInlineTextFormatter {
 
     private val TOKEN_REGEX = Regex(
-        """(\*\*\*(.+?)\*\*\*)|(\*\*(.+?)\*\*)|(__(.+?)__)|(~~(.+?)~~)|(==(.+?)==)|(`([^`]+?)`)|(\[([^\]]+?)]\(([^)]+?)\))|(\\\((.+?)\\\))|(\$([^\s$\n](?:[^$\n]*?[^\s$\n])?)\$)|(\*([^\s*](?:[^*\n]*?[^\s*])?)\*)""",
+        """(\*\*\*(.+?)\*\*\*)|(\*\*(.+?)\*\*)|(__(.+?)__)|(~~(.+?)~~)|(==(.+?)==)|(`([^`]+?)`)|(!?\[([^\]]*?)]\(([^)]+?)\))|(\\\((.+?)\\\))|(\$([^\s$\n](?:[^$\n]*?[^\s$\n])?)\$)|(\*([^\s*](?:[^*\n]*?[^\s*])?)\*)""",
         setOf(RegexOption.DOT_MATCHES_ALL)
     )
 
@@ -109,17 +109,20 @@ object RichInlineTextFormatter {
                         append(" ${match.groups[12]!!.value} ")
                         pop()
                     }
-                    // [label](url)
+                    // [label](url) or ![alt](url)
                     match.groups[14] != null -> {
-                        pushStyle(
-                            SpanStyle(
-                                color = palette.questionTone.ink,
-                                textDecoration = TextDecoration.Underline,
-                                fontWeight = FontWeight.Medium
+                        val label = match.groups[14]!!.value
+                        if (label.isNotEmpty()) {
+                            pushStyle(
+                                SpanStyle(
+                                    color = palette.questionTone.ink,
+                                    textDecoration = TextDecoration.Underline,
+                                    fontWeight = FontWeight.Medium
+                                )
                             )
-                        )
-                        append(match.groups[14]!!.value)
-                        pop()
+                            append(label)
+                            pop()
+                        }
                     }
                     // \(inline math\)
                     match.groups[17] != null -> {

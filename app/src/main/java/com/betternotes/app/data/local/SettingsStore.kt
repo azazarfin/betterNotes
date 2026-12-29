@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.betternotes.app.BuildConfig
 import com.betternotes.app.domain.model.SyncBackendType
 import com.betternotes.app.domain.model.ThemePreference
+import com.betternotes.app.domain.model.WebImagePastePreference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -59,7 +60,8 @@ data class AppSettings(
     val supabaseAnonKey: String = "",
     val lastSyncTime: Long = 0L,
     val showKeyboardCueHint: Boolean = true,
-    val readingSettings: ReadingSettings = ReadingSettings()
+    val readingSettings: ReadingSettings = ReadingSettings(),
+    val webImagePastePreference: WebImagePastePreference = WebImagePastePreference.ASK
 ) {
     companion object {
         // Injected at build time from BETTERNOTES_SYNC_URL (CI secret/var) or local.properties (betternotes.syncUrl).
@@ -127,7 +129,10 @@ class SettingsStore(private val context: Context) {
                 textScale = (prefs[KEY_READING_TEXT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.40f),
                 textureEnabled = prefs[KEY_READING_TEXTURE_ENABLED] ?: true,
                 textureIntensity = (prefs[KEY_READING_TEXTURE_INTENSITY] ?: 0.55f).coerceIn(0.15f, 1.0f)
-            )
+            ),
+            webImagePastePreference = prefs[KEY_WEB_IMAGE_PASTE_PREF]?.let {
+                runCatching { WebImagePastePreference.valueOf(it) }.getOrNull()
+            } ?: WebImagePastePreference.ASK
         )
     }
 
@@ -218,6 +223,12 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    suspend fun setWebImagePastePreference(pref: WebImagePastePreference) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_WEB_IMAGE_PASTE_PREF] = pref.name
+        }
+    }
+
     companion object {
         private val KEY_AUTH_MODE = stringPreferencesKey("auth_mode")
         private val KEY_USER_ID = stringPreferencesKey("user_id")
@@ -241,5 +252,6 @@ class SettingsStore(private val context: Context) {
         private val KEY_READING_TEXT_SCALE = floatPreferencesKey("reading_text_scale")
         private val KEY_READING_TEXTURE_ENABLED = booleanPreferencesKey("reading_texture_enabled")
         private val KEY_READING_TEXTURE_INTENSITY = floatPreferencesKey("reading_texture_intensity")
+        private val KEY_WEB_IMAGE_PASTE_PREF = stringPreferencesKey("web_image_paste_pref")
     }
 }

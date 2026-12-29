@@ -2,6 +2,7 @@ package com.betternotes.app.domain.io
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
@@ -12,6 +13,7 @@ import com.betternotes.app.domain.model.AnnotationKind
 import com.betternotes.app.domain.model.Note
 import com.betternotes.app.domain.model.NoteBlock
 import com.betternotes.app.domain.model.NoteSourceType
+import com.betternotes.app.domain.model.NoteWebImageMode
 import com.betternotes.app.domain.parser.LatexMathFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -51,7 +53,11 @@ object NoteExporter {
                 is NoteBlock.Code -> append("\n--- ${block.language.ifBlank { "Snippet" }} ---\n${block.code}\n---\n\n")
                 is NoteBlock.MathFormula -> append("\n  ${LatexMathFormatter.toReadableInline(block.latex)}\n\n")
                 is NoteBlock.Divider -> append("\n────────────────────────\n\n")
-                is NoteBlock.Image -> append("[Photo: ${block.caption.ifBlank { "Attachment" }}]\n\n")
+                is NoteBlock.Image -> {
+                    if (!block.isWebImage || note.webImageMode == NoteWebImageMode.SHOW) {
+                        append("[Photo: ${block.caption.ifBlank { "Attachment" }}]\n\n")
+                    }
+                }
             }
         }
     }.trim()
@@ -241,8 +247,36 @@ object NoteExporter {
                         y += 16f
                     }
                     is NoteBlock.Image -> {
-                        drawWrapped("[Photo: ${block.caption.ifBlank { "Attached image" }}]", bodyPaint, marginX, contentWidth, 17f)
-                        y += 6f
+                        if (!block.isWebImage || note.webImageMode == NoteWebImageMode.SHOW) {
+                            val imgFile = block.localPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
+                            val bitmap = imgFile?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
+                            if (bitmap != null) {
+                                try {
+                                    val aspect = bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
+                                    val maxH = 260f
+                                    var drawW = contentWidth
+                                    var drawH = drawW * aspect
+                                    if (drawH > maxH) {
+                                        drawH = maxH
+                                        drawW = (drawH / aspect.coerceAtLeast(0.05f)).coerceAtMost(contentWidth)
+                                    }
+                                    ensureSpace(drawH + 28f)
+                                    val left = marginX + (contentWidth - drawW) / 2f
+                                    val dst = RectF(left, y, left + drawW, y + drawH)
+                                    canvas.drawBitmap(bitmap, null, dst, null)
+                                    y += drawH + 14f
+                                    if (block.caption.isNotBlank()) {
+                                        drawWrapped(block.caption, bodyPaint, marginX, contentWidth, 16f)
+                                    }
+                                    y += 8f
+                                } finally {
+                                    bitmap.recycle()
+                                }
+                            } else {
+                                drawWrapped("[Photo: ${block.caption.ifBlank { "Attached image" }}]", bodyPaint, marginX, contentWidth, 17f)
+                                y += 6f
+                            }
+                        }
                     }
                 }
             }

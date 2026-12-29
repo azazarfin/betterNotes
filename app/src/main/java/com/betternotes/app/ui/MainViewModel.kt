@@ -18,8 +18,10 @@ import com.betternotes.app.domain.model.Note
 import com.betternotes.app.domain.model.NoteBlock
 import com.betternotes.app.domain.model.NoteColorLabel
 import com.betternotes.app.domain.model.NoteSourceType
+import com.betternotes.app.domain.model.NoteWebImageMode
 import com.betternotes.app.domain.model.SyncBackendType
 import com.betternotes.app.domain.model.ThemePreference
+import com.betternotes.app.domain.model.WebImagePastePreference
 import com.betternotes.app.domain.parser.AiSmartPasteParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,6 +36,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = app.vaultRepository
     private val settingsStore = app.settingsStore
     private val importer = app.documentImporter
+    private val webImageDownloader = app.webImageDownloader
 
     val lockState: StateFlow<VaultLockState> = repo.lockState
     val syncStatus: StateFlow<SyncStatus> = repo.syncStatus
@@ -200,6 +203,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsStore.setReadingSettings(readingSettings) }
     }
 
+    fun setWebImagePastePreference(pref: WebImagePastePreference) {
+        viewModelScope.launch { settingsStore.setWebImagePastePreference(pref) }
+    }
+
+    suspend fun downloadWebImage(url: String): Result<String> =
+        webImageDownloader.downloadToLocalFile(url)
+
+    suspend fun downloadMissingWebImages(
+        blocks: List<NoteBlock>,
+        onImageLoaded: (blockId: String, localPath: String) -> Unit,
+        onImageFailed: (blockId: String, errorMessage: String) -> Unit
+    ) {
+        webImageDownloader.downloadMissingImages(
+            blocks = blocks,
+            onImageLoaded = onImageLoaded,
+            onImageFailed = onImageFailed
+        )
+    }
+
     fun saveSyncConfig(
         backendType: SyncBackendType,
         selfHostedUrl: String,
@@ -241,10 +263,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val first = list.firstOrNull()
                 if (first is NoteBlock.Heading && first.text == parsed.suggestedTitle) list.drop(1) else list
             }
+            val pref = settingsStore.current().webImagePastePreference
+            val webImageMode = if (parsed.hasWebImages) {
+                when (pref) {
+                    WebImagePastePreference.ASK -> NoteWebImageMode.PENDING
+                    WebImagePastePreference.ALWAYS_LOAD -> NoteWebImageMode.SHOW
+                    WebImagePastePreference.ALWAYS_HIDE -> NoteWebImageMode.HIDE
+                }
+            } else {
+                NoteWebImageMode.SHOW
+            }
             val note = Note(
                 title = title,
                 blocks = bodyBlocks + NoteBlock.Paragraph(),
-                sourceType = if (parsed.isRichFormatted) NoteSourceType.AI_PASTE else NoteSourceType.MANUAL
+                sourceType = if (parsed.isRichFormatted) NoteSourceType.AI_PASTE else NoteSourceType.MANUAL,
+                webImageMode = webImageMode
             )
             val saved = repo.saveNote(note)
             _pendingOpenNoteId.value = saved.id
@@ -255,7 +288,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importDocument(uri: Uri) {
         viewModelScope.launch {
-            runCatching { importer.importFromUri(uri) }
+            val pref = settingsStore.current().webImagePastePreference
+            runCatching { importer.importFromUri(uri, pref) }
                 .onSuccess { imported ->
                     val saved = repo.saveNote(imported)
                     _pendingOpenNoteId.value = saved.id

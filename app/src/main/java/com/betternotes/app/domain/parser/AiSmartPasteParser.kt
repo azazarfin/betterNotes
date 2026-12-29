@@ -7,8 +7,12 @@ data class SmartPasteResult(
     val isRichFormatted: Boolean,
     val blocks: List<NoteBlock>,
     val suggestedTitle: String?,
-    val summaryLabel: String
-)
+    val summaryLabel: String,
+    val webImageCount: Int = 0
+) {
+    val hasWebImages: Boolean
+        get() = webImageCount > 0
+}
 
 /**
  * Intelligent parser for content copied from ChatGPT, Claude, Gemini, Perplexity, DeepSeek,
@@ -18,16 +22,30 @@ data class SmartPasteResult(
  */
 object AiSmartPasteParser {
 
-    private val HEADING_REGEX = Regex("^(#{1,4})\\s+(.+)$")
+    private val HEADING_REGEX = Regex("^(#{1,6})\\s+(.+)$")
     private val CHECKLIST_REGEX = Regex("^(\\s*)[-*+•◦▪▫]\\s+\\[([ xX])]\\s*(.*)$")
     private val BULLET_REGEX = Regex("^(\\s*)[-*+•◦▪▫‣●○]\\s+(.+)$")
-    private val NUMBERED_REGEX = Regex("^(\\s*)(\\d+)[.)]\\s+(.+)$")
+    private val NUMBERED_REGEX = Regex("^(\\s*)(\\d+)\\\\?[.)]\\s+(.+)$")
     private val DIVIDER_REGEX = Regex("""^\s*(?:---+|\*\*\*+|___+)\s*$""")
     private val TABLE_SEPARATOR_REGEX = Regex("^\\|?(?:\\s*:?-{2,}:?\\s*\\|)+\\s*:?-{2,}:?\\s*\\|?$")
     private val CODE_FENCE_REGEX = Regex("^\\s*(```|~~~)\\s*([\\w#+.-]*)\\s*$")
     private val CALLOUT_REGEX = Regex("^>\\s*\\[!([A-Za-z]+)]\\s*(.*)$")
     private val CITATION_ARTIFACT_REGEX = Regex("[\\uE200-\\uE2FF]+.*?[\\uE200-\\uE2FF]+")
     private val STANDALONE_BOLD_LINE_REGEX = Regex("^\\*\\*([^*\\n]{2,120})\\*\\*$")
+    private val STANDALONE_WEB_IMAGE_REGEX = Regex(
+        """^!\[([^\]]*)]\((?:<(https?://[^>]+)>|(https?://(?:[^\s()]+|\([^\s()]*\))+))(?:\s+["'][^"']*["'])?\)$""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val LINKED_WEB_IMAGE_REGEX = Regex(
+        """^\[!\[([^\]]*)]\((?:<(https?://[^>]+)>|(https?://(?:[^\s()]+|\([^\s()]*\))+))(?:\s+["'][^"']*["'])?\)]\([^)]+\)$""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val INLINE_WEB_IMAGE_REGEX = Regex(
+        """\[!\[([^\]]*)]\((?:<(https?://[^>]+)>|(https?://(?:[^\s()]+|\([^\s()]*\))+))(?:\s+["'][^"']*["'])?\)]\([^)]+\)|!\[([^\]]*)]\((?:<(https?://[^>]+)>|(https?://(?:[^\s()]+|\([^\s()]*\))+))(?:\s+["'][^"']*["'])?\)""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val PROTECTED_INLINE_SPAN_REGEX = Regex("""`[^`]+`|\\\(.+?\\\)|\$[^\s$\n](?:[^$\n]*?[^\s$\n])?\$""")
+    private val MARKDOWN_PUNCT_ESCAPE_REGEX = Regex("""\\([.\-+#!&'"|/:~])""")
 
     fun parseClipboard(plainText: String, htmlText: String? = null): SmartPasteResult {
         val sourceMarkdown = if (!htmlText.isNullOrBlank() && shouldPreferHtml(plainText, htmlText)) {
@@ -54,6 +72,7 @@ object AiSmartPasteParser {
         var hasMath = false
         var hasLists = false
         var hasAnnotations = false
+        var webImageCount = 0
         var hasInlineFormatting = cleaned.contains("**") || cleaned.contains("__") ||
             cleaned.contains("~~") || cleaned.contains("==") ||
             cleaned.contains("$") || cleaned.contains("\\(")
@@ -118,17 +137,31 @@ object AiSmartPasteParser {
 
             // 3. Markdown Table (header + separator + data rows)
             if (trimmed.contains("|") && i + 1 < lines.size && TABLE_SEPARATOR_REGEX.matches(lines[i + 1].trim())) {
-                val headers = splitTableRow(trimmed)
+                val headers = splitTableRow(trimmed).map { unescapeMarkdownText(it) }
                 i += 2
                 val rows = mutableListOf<List<String>>()
                 while (i < lines.size && lines[i].trim().contains("|") && lines[i].trim().isNotEmpty()) {
-                    val rowCells = splitTableRow(lines[i].trim())
+                    val rowCells = splitTableRow(lines[i].trim()).map { unescapeMarkdownText(it) }
                     val normalizedRow = List(headers.size) { col -> rowCells.getOrElse(col) { "" } }
                     rows.add(normalizedRow)
                     i++
                 }
                 blocks.add(NoteBlock.Table(headers = headers, rows = rows))
                 hasTables = true
+                continue
+            }
+
+            // 3b. Standalone Markdown Web Image: ![caption](https://...) or [![caption](https://...)](link)
+            val standaloneImg = extractStandaloneWebImage(trimmed)
+            if (standaloneImg != null) {
+                blocks.add(
+                    NoteBlock.Image(
+                        caption = unescapeMarkdownText(standaloneImg.first),
+                        remoteUrl = standaloneImg.second
+                    )
+                )
+                webImageCount++
+                i++
                 continue
             }
 
@@ -139,11 +172,11 @@ object AiSmartPasteParser {
                 continue
             }
 
-            // 5. ATX Headings (# .. ####)
+            // 5. ATX Headings (# .. ######)
             val headingMatch = HEADING_REGEX.matchEntire(trimmed)
             if (headingMatch != null) {
                 val level = headingMatch.groupValues[1].length.coerceIn(1, 3)
-                val titleText = cleanInlineHeading(headingMatch.groupValues[2])
+                val titleText = unescapeMarkdownText(cleanInlineHeading(headingMatch.groupValues[2]))
                 blocks.add(NoteBlock.Heading(level = level, text = titleText))
                 hasHeadings = true
                 i++
@@ -155,7 +188,7 @@ object AiSmartPasteParser {
                 val nextTrimmed = lines[i + 1].trim()
                 if (nextTrimmed.matches(Regex("^={3,}$")) || nextTrimmed.matches(Regex("^-{3,}$"))) {
                     val level = if (nextTrimmed.startsWith("=")) 1 else 2
-                    blocks.add(NoteBlock.Heading(level = level, text = cleanInlineHeading(trimmed)))
+                    blocks.add(NoteBlock.Heading(level = level, text = unescapeMarkdownText(cleanInlineHeading(trimmed))))
                     hasHeadings = true
                     i += 2
                     continue
@@ -174,10 +207,10 @@ object AiSmartPasteParser {
                         "QUESTION", "FAQ", "HELP" -> AnnotationKind.QUESTION
                         else -> AnnotationKind.NOTE
                     }
-                    val firstLineText = calloutMatch.groupValues[2].trim()
+                    val firstLineText = unescapeMarkdownText(calloutMatch.groupValues[2].trim())
                     if (firstLineText.isNotEmpty()) quoteLines.add(firstLineText)
                 } else {
-                    val stripped = trimmed.removePrefix(">").trim()
+                    val stripped = unescapeMarkdownText(trimmed.removePrefix(">").trim())
                     val cue = KeyboardCueDetector.detectAnnotationPrefix(stripped)
                     if (cue != null) {
                         kind = cue.first
@@ -188,7 +221,7 @@ object AiSmartPasteParser {
                 }
                 i++
                 while (i < lines.size && lines[i].trim().startsWith(">")) {
-                    val nextLine = lines[i].trim().removePrefix(">").trim()
+                    val nextLine = unescapeMarkdownText(lines[i].trim().removePrefix(">").trim())
                     if (nextLine.isNotEmpty()) quoteLines.add(nextLine)
                     i++
                 }
@@ -201,7 +234,7 @@ object AiSmartPasteParser {
             val checkMatch = CHECKLIST_REGEX.matchEntire(line)
             if (checkMatch != null) {
                 val checked = checkMatch.groupValues[2].equals("x", ignoreCase = true)
-                val text = checkMatch.groupValues[3].trim()
+                val text = unescapeMarkdownText(checkMatch.groupValues[3].trim())
                 blocks.add(NoteBlock.ChecklistItem(text = text, checked = checked))
                 hasLists = true
                 i++
@@ -212,18 +245,18 @@ object AiSmartPasteParser {
             val bulletMatch = BULLET_REGEX.matchEntire(line)
             if (bulletMatch != null) {
                 val indent = (bulletMatch.groupValues[1].length / 2).coerceAtMost(3)
-                blocks.add(NoteBlock.BulletItem(text = bulletMatch.groupValues[2].trim(), indent = indent))
+                blocks.add(NoteBlock.BulletItem(text = unescapeMarkdownText(bulletMatch.groupValues[2].trim()), indent = indent))
                 hasLists = true
                 i++
                 continue
             }
 
-            // 10. Numbered list items (1. / 2))
+            // 10. Numbered list items (1. / 1\. / 2))
             val numberedMatch = NUMBERED_REGEX.matchEntire(line)
             if (numberedMatch != null) {
                 val indent = (numberedMatch.groupValues[1].length / 2).coerceAtMost(3)
                 val num = numberedMatch.groupValues[2].toIntOrNull() ?: 1
-                blocks.add(NoteBlock.NumberedItem(number = num, text = numberedMatch.groupValues[3].trim(), indent = indent))
+                blocks.add(NoteBlock.NumberedItem(number = num, text = unescapeMarkdownText(numberedMatch.groupValues[3].trim()), indent = indent))
                 hasLists = true
                 i++
                 continue
@@ -232,7 +265,7 @@ object AiSmartPasteParser {
             // 11. Standalone all-bold line (Gemini / ChatGPT section title pattern, e.g. "**165Hz: Pushing 144Hz to the DisplayPort 1.2 limit**")
             val boldHeadingMatch = STANDALONE_BOLD_LINE_REGEX.matchEntire(trimmed)
             if (boldHeadingMatch != null) {
-                val inner = boldHeadingMatch.groupValues[1].trim()
+                val inner = unescapeMarkdownText(boldHeadingMatch.groupValues[1].trim())
                 val looksLikeHeading = inner.length <= 105 &&
                     !inner.endsWith(".") &&
                     !inner.endsWith("!") &&
@@ -247,7 +280,8 @@ object AiSmartPasteParser {
             }
 
             // 12. Natural language annotation cue at paragraph start (e.g., "Important: ...", "Note: ...")
-            val naturalAnnotation = KeyboardCueDetector.detectAnnotationPrefix(trimmed)
+            val unescapedLine = unescapeMarkdownText(trimmed)
+            val naturalAnnotation = KeyboardCueDetector.detectAnnotationPrefix(unescapedLine)
             if (naturalAnnotation != null && naturalAnnotation.second.isNotBlank()) {
                 blocks.add(NoteBlock.Annotation(kind = naturalAnnotation.first, text = naturalAnnotation.second))
                 hasAnnotations = true
@@ -255,16 +289,41 @@ object AiSmartPasteParser {
                 continue
             }
 
+            // 12b. Inline web image(s) embedded inside a paragraph line
+            val inlineImageMatches = INLINE_WEB_IMAGE_REGEX.findAll(trimmed).toList()
+            if (inlineImageMatches.isNotEmpty()) {
+                var cursor = 0
+                for (m in inlineImageMatches) {
+                    val before = unescapeMarkdownText(trimmed.substring(cursor, m.range.first).trim())
+                    if (before.isNotEmpty()) {
+                        blocks.add(NoteBlock.Paragraph(text = before))
+                    }
+                    val alt = (m.groups[1]?.value ?: m.groups[4]?.value).orEmpty().trim()
+                    val url = (m.groups[2]?.value ?: m.groups[3]?.value ?: m.groups[5]?.value ?: m.groups[6]?.value).orEmpty().trim()
+                    if (url.isNotEmpty()) {
+                        blocks.add(NoteBlock.Image(caption = unescapeMarkdownText(alt), remoteUrl = url))
+                        webImageCount++
+                    }
+                    cursor = m.range.last + 1
+                }
+                val after = unescapeMarkdownText(trimmed.substring(cursor).trim())
+                if (after.isNotEmpty()) {
+                    blocks.add(NoteBlock.Paragraph(text = after))
+                }
+                i++
+                continue
+            }
+
             // 13. Standard Paragraph: Preserve EVERY newline-delimited paragraph cleanly!
             // Mobile chatbots (Gemini, ChatGPT, Claude) separate paragraphs with single or double newlines,
             // never hard 80-column wraps — keeping each line its own Paragraph prevents walls of text.
-            blocks.add(NoteBlock.Paragraph(text = trimmed))
+            blocks.add(NoteBlock.Paragraph(text = unescapedLine))
             i++
         }
 
-        val finalBlocks = blocks.ifEmpty { listOf(NoteBlock.Paragraph(text = cleaned)) }
+        val finalBlocks = blocks.ifEmpty { listOf(NoteBlock.Paragraph(text = unescapeMarkdownText(cleaned))) }
         val isRich = hasHeadings || hasTables || hasCode || hasMath || hasLists ||
-            hasAnnotations || hasInlineFormatting || finalBlocks.size > 1
+            hasAnnotations || webImageCount > 0 || hasInlineFormatting || finalBlocks.size > 1
 
         // Only auto-promote a heading as the note title if it appears at the top (first block),
         // preventing a mid-document subheading from duplicating as the document title.
@@ -287,6 +346,7 @@ object AiSmartPasteParser {
 
         val featureNames = buildList {
             if (hasHeadings) add("headings")
+            if (webImageCount > 0) add("images")
             if (hasTables) add("tables")
             if (hasMath) add("math")
             if (hasCode) add("code")
@@ -304,8 +364,102 @@ object AiSmartPasteParser {
             isRichFormatted = isRich,
             blocks = finalBlocks,
             suggestedTitle = suggestedTitle,
-            summaryLabel = summary
+            summaryLabel = summary,
+            webImageCount = webImageCount
         )
+    }
+
+    /**
+     * Extracts (caption, https/http url) if [line] is a standalone Markdown image
+     * (`![alt](https://...)` or `[![alt](https://...)](link)`). Never accepts local file URIs.
+     */
+    fun extractStandaloneWebImage(line: String): Pair<String, String>? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("![") && !trimmed.startsWith("[![")) return null
+        val match = LINKED_WEB_IMAGE_REGEX.matchEntire(trimmed)
+            ?: STANDALONE_WEB_IMAGE_REGEX.matchEntire(trimmed)
+            ?: return null
+        val alt = match.groupValues[1].trim()
+        val url = match.groupValues[2].ifEmpty { match.groupValues[3] }.trim()
+        if (!url.startsWith("https://", ignoreCase = true) && !url.startsWith("http://", ignoreCase = true)) {
+            return null
+        }
+        return alt to url
+    }
+
+    /**
+     * Upgrades notes saved before web-image parsing & backslash-unescaping were added:
+     * converts standalone `![alt](https://...)` paragraphs into `NoteBlock.Image` blocks
+     * and cleans escaped numbered dots like `1\. Education Policy`.
+     * Returns null if no blocks needed upgrading.
+     */
+    fun upgradeLegacyBlocksIfNeeded(blocks: List<NoteBlock>): List<NoteBlock>? {
+        var changed = false
+        val upgraded = blocks.map { block ->
+            when (block) {
+                is NoteBlock.Paragraph -> {
+                    val img = extractStandaloneWebImage(block.text)
+                    if (img != null) {
+                        changed = true
+                        NoteBlock.Image(
+                            id = block.id,
+                            caption = unescapeMarkdownText(img.first),
+                            remoteUrl = img.second
+                        )
+                    } else {
+                        val cleaned = unescapeMarkdownText(block.text)
+                        val numbered = NUMBERED_REGEX.matchEntire(block.text.trim())
+                        if (block.text.contains("\\.") && numbered != null) {
+                            changed = true
+                            NoteBlock.NumberedItem(
+                                id = block.id,
+                                number = numbered.groupValues[2].toIntOrNull() ?: 1,
+                                text = unescapeMarkdownText(numbered.groupValues[3].trim())
+                            )
+                        } else if (cleaned != block.text) {
+                            changed = true
+                            block.copy(text = cleaned)
+                        } else {
+                            block
+                        }
+                    }
+                }
+                is NoteBlock.Heading -> {
+                    val cleaned = unescapeMarkdownText(block.text)
+                    if (cleaned != block.text) {
+                        changed = true
+                        block.copy(text = cleaned)
+                    } else block
+                }
+                else -> block
+            }
+        }
+        return if (changed) upgraded else null
+    }
+
+    /**
+     * Unescapes Markdown punctuation escapes (like `1\.`, `\-`, `\#`) outside inline code
+     * and inline LaTeX math spans so non-technical users never see raw backslashes.
+     */
+    internal fun unescapeMarkdownText(input: String): String {
+        if (!input.contains('\\')) return input
+        val protectedRanges = PROTECTED_INLINE_SPAN_REGEX.findAll(input).map { it.range }.toList()
+        if (protectedRanges.isEmpty()) {
+            return MARKDOWN_PUNCT_ESCAPE_REGEX.replace(input, "$1")
+        }
+        val sb = StringBuilder(input.length)
+        var cursor = 0
+        for (range in protectedRanges) {
+            if (range.first > cursor) {
+                sb.append(MARKDOWN_PUNCT_ESCAPE_REGEX.replace(input.substring(cursor, range.first), "$1"))
+            }
+            sb.append(input.substring(range.first, range.last + 1))
+            cursor = range.last + 1
+        }
+        if (cursor < input.length) {
+            sb.append(MARKDOWN_PUNCT_ESCAPE_REGEX.replace(input.substring(cursor), "$1"))
+        }
+        return sb.toString()
     }
 
     private fun trimTitleAtWordBoundary(text: String, maxChars: Int): String {
@@ -352,6 +506,7 @@ object AiSmartPasteParser {
 
         val lower = htmlText.lowercase()
         return lower.contains("<table") ||
+            lower.contains("<img") ||
             lower.contains("<h1") ||
             lower.contains("<h2") ||
             lower.contains("<h3") ||
@@ -450,6 +605,26 @@ object AiSmartPasteParser {
             val cleanedLi = stripHtmlTags(convertInlineHtml(li.groupValues[1]))
                 .replace(Regex("\\s+"), " ").trim()
             if (cleanedLi.isNotEmpty()) "\n- $cleanedLi\n" else ""
+        }
+
+        // 5b. Web images (<img src="https://..." alt="...">)
+        text = Regex("(?is)<img\\s+([^>]*?)\\s*/?>").replace(text) { imgMatch ->
+            val attrs = imgMatch.groupValues[1]
+            val rawSrc = Regex("""(?is)\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')""")
+                .find(attrs)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }?.trim().orEmpty()
+            val src = decodeHtmlEntities(rawSrc)
+            if (!src.startsWith("https://", ignoreCase = true) && !src.startsWith("http://", ignoreCase = true)) {
+                ""
+            } else {
+                val rawAlt = Regex("""(?is)\balt\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+                    .find(attrs)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }.orEmpty()
+                val alt = decodeHtmlEntities(rawAlt)
+                    .replace("\n", " ")
+                    .replace("[", "")
+                    .replace("]", "")
+                    .trim()
+                "\n\n![$alt]($src)\n\n"
+            }
         }
 
         // 6. Horizontal rules and line breaks

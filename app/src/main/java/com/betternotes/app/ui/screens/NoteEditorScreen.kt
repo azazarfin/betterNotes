@@ -45,19 +45,24 @@ import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.HideImage
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Title
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -115,6 +120,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.betternotes.app.data.local.ReadingSettings
 import com.betternotes.app.domain.io.NoteExporter
@@ -124,11 +131,15 @@ import com.betternotes.app.domain.model.Note
 import com.betternotes.app.domain.model.NoteBlock
 import com.betternotes.app.domain.model.NoteColorLabel
 import com.betternotes.app.domain.model.NoteSourceType
+import com.betternotes.app.domain.model.NoteWebImageMode
+import com.betternotes.app.domain.model.WebImagePastePreference
 import com.betternotes.app.domain.parser.AiSmartPasteParser
 import com.betternotes.app.domain.parser.ClipboardRichTextExtractor
 import com.betternotes.app.domain.parser.KeyboardCueDetector
 import com.betternotes.app.ui.components.AnnotationKindChip
 import com.betternotes.app.ui.components.EditorialCodeCard
+import com.betternotes.app.ui.components.EditorialPrimaryButton
+import com.betternotes.app.ui.components.EditorialSecondaryButton
 import com.betternotes.app.ui.components.EditorialTableCard
 import com.betternotes.app.ui.components.MathFormulaCard
 import com.betternotes.app.ui.components.PaperTextureOverlay
@@ -137,6 +148,7 @@ import com.betternotes.app.ui.components.SourceTypePill
 import com.betternotes.app.ui.components.annotationIcon
 import com.betternotes.app.ui.theme.EditorialTheme
 import com.betternotes.app.ui.theme.NewsreaderFontFamily
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -153,7 +165,11 @@ fun NoteEditorScreen(
     isAccountEncrypted: Boolean,
     showKeyboardCueHint: Boolean,
     readingSettings: ReadingSettings,
+    webImagePastePreference: WebImagePastePreference,
     onUpdateReadingSettings: (ReadingSettings) -> Unit,
+    onUpdateWebImagePastePreference: (WebImagePastePreference) -> Unit,
+    onDownloadWebImage: suspend (String) -> Result<String>,
+    onDownloadMissingWebImages: suspend (List<NoteBlock>, (String, String) -> Unit, (String, String) -> Unit) -> Unit,
     onDismissCueHint: () -> Unit,
     onSaveNote: (Note) -> Unit,
     onAttachImage: suspend (android.net.Uri) -> String,
@@ -171,6 +187,13 @@ fun NoteEditorScreen(
     var showStyleSheet by remember { mutableStateOf(false) }
     var showReadingSheet by remember { mutableStateOf(false) }
     var showAnnotationPicker by remember { mutableStateOf(false) }
+    var showWebImagesPrompt by remember(note.id) {
+        mutableStateOf(note.hasWebImages && note.webImageMode == NoteWebImageMode.PENDING)
+    }
+    var loadingImageIds by remember(note.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var failedImageErrors by remember(note.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var previewImageBlock by remember(note.id) { mutableStateOf<NoteBlock.Image?>(null) }
+    var activeDownloadJob by remember(note.id) { mutableStateOf<Job?>(null) }
     var undoSnapshot by remember { mutableStateOf<Note?>(null) }
     var hasPendingChanges by remember { mutableStateOf(false) }
 
@@ -179,6 +202,74 @@ fun NoteEditorScreen(
     val latestDraft by rememberUpdatedState(draft)
     val latestDirty by rememberUpdatedState(hasPendingChanges)
     val latestOnSave by rememberUpdatedState(onSaveNote)
+    val latestWebImagePref by rememberUpdatedState(webImagePastePreference)
+
+    fun updateDraft(transform: (Note) -> Note) {
+        draft = transform(draft)
+        hasPendingChanges = true
+    }
+
+    // Automatically upgrade legacy v1.0.0 notes that contain raw `![alt](https://...)` paragraphs
+    // or `1\.` escaped headings so existing notes fix themselves cleanly the moment they are opened!
+    LaunchedEffect(note.id) {
+        val upgraded = AiSmartPasteParser.upgradeLegacyBlocksIfNeeded(draft.blocks)
+        if (upgraded != null) {
+            val discoveredNewWebImages = upgraded.any { it is NoteBlock.Image && it.isWebImage } && !draft.hasWebImages
+            val nextMode = if (discoveredNewWebImages) {
+                when (latestWebImagePref) {
+                    WebImagePastePreference.ASK -> NoteWebImageMode.PENDING
+                    WebImagePastePreference.ALWAYS_LOAD -> NoteWebImageMode.SHOW
+                    WebImagePastePreference.ALWAYS_HIDE -> NoteWebImageMode.HIDE
+                }
+            } else {
+                draft.webImageMode
+            }
+            updateDraft { it.copy(blocks = upgraded, webImageMode = nextMode) }
+            if (discoveredNewWebImages && nextMode == NoteWebImageMode.PENDING) {
+                showWebImagesPrompt = true
+            }
+        }
+    }
+
+    // Download any missing web images when this note's web images are set to SHOW,
+    // without cancelling in-flight downloads as individual images finish and update draft.
+    LaunchedEffect(draft.id, draft.webImageMode, draft.webImageCount) {
+        if (draft.webImageMode != NoteWebImageMode.SHOW) return@LaunchedEffect
+        val toDownload = draft.blocks.filterIsInstance<NoteBlock.Image>().filter { img ->
+            img.isWebImage &&
+                (img.localPath.isBlank() || !File(img.localPath).exists()) &&
+                img.id !in loadingImageIds &&
+                !failedImageErrors.containsKey(img.id)
+        }
+        if (toDownload.isEmpty()) return@LaunchedEffect
+        val ids = toDownload.map { it.id }.toSet()
+        loadingImageIds = loadingImageIds + ids
+        activeDownloadJob = scope.launch {
+            try {
+                onDownloadMissingWebImages(
+                    toDownload,
+                    { blockId, localPath ->
+                        loadingImageIds = loadingImageIds - blockId
+                        failedImageErrors = failedImageErrors - blockId
+                        updateDraft { cur ->
+                            val updatedBlocks = cur.blocks.map { blk ->
+                                if (blk is NoteBlock.Image && blk.id == blockId) {
+                                    blk.copy(localPath = localPath)
+                                } else blk
+                            }
+                            cur.copy(blocks = updatedBlocks)
+                        }
+                    },
+                    { blockId, err ->
+                        loadingImageIds = loadingImageIds - blockId
+                        failedImageErrors = failedImageErrors + (blockId to err)
+                    }
+                )
+            } finally {
+                loadingImageIds = loadingImageIds - ids
+            }
+        }
+    }
 
     // Auto-save smoothly after 450ms of typing pause
     LaunchedEffect(draft, hasPendingChanges) {
@@ -198,9 +289,50 @@ fun NoteEditorScreen(
         }
     }
 
-    fun updateDraft(transform: (Note) -> Note) {
-        draft = transform(draft)
-        hasPendingChanges = true
+    fun applyWebImageChoice(loadImages: Boolean, rememberChoice: Boolean) {
+        showWebImagesPrompt = false
+        val nextMode = if (loadImages) NoteWebImageMode.SHOW else NoteWebImageMode.HIDE
+        if (loadImages) {
+            failedImageErrors = emptyMap()
+        } else {
+            activeDownloadJob?.cancel()
+            activeDownloadJob = null
+            loadingImageIds = emptySet()
+        }
+        updateDraft { it.copy(webImageMode = nextMode) }
+        if (rememberChoice) {
+            onUpdateWebImagePastePreference(
+                if (loadImages) WebImagePastePreference.ALWAYS_LOAD else WebImagePastePreference.ALWAYS_HIDE
+            )
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    if (loadImages) "Saved — web images will load automatically (changeable in Settings)."
+                    else "Saved — pasted web images will stay hidden (changeable in Settings)."
+                )
+            }
+        }
+    }
+
+    fun retrySingleWebImage(block: NoteBlock.Image) {
+        if (!block.isWebImage) return
+        failedImageErrors = failedImageErrors - block.id
+        loadingImageIds = loadingImageIds + block.id
+        scope.launch {
+            val result = onDownloadWebImage(block.remoteUrl)
+            loadingImageIds = loadingImageIds - block.id
+            result.onSuccess { localPath ->
+                updateDraft { cur ->
+                    val nextBlocks = cur.blocks.map { blk ->
+                        if (blk is NoteBlock.Image && blk.id == block.id) {
+                            blk.copy(localPath = localPath)
+                        } else blk
+                    }
+                    cur.copy(blocks = nextBlocks)
+                }
+            }.onFailure { err ->
+                failedImageErrors = failedImageErrors + (block.id to (err.message ?: "Couldn't load image"))
+            }
+        }
     }
 
     fun flushAndBack() {
@@ -261,6 +393,15 @@ fun NoteEditorScreen(
         }
 
         val newTitle = if (promoteTitle) parsed.suggestedTitle.orEmpty() else draft.title
+        val nextWebImageMode = if (parsed.hasWebImages) {
+            when (latestWebImagePref) {
+                WebImagePastePreference.ASK -> NoteWebImageMode.PENDING
+                WebImagePastePreference.ALWAYS_LOAD -> NoteWebImageMode.SHOW
+                WebImagePastePreference.ALWAYS_HIDE -> NoteWebImageMode.HIDE
+            }
+        } else {
+            draft.webImageMode
+        }
 
         undoSnapshot = previous
         focusedBlockId = null // Immediately show rich formatted bold/headings/tables instead of raw syntax
@@ -268,10 +409,14 @@ fun NoteEditorScreen(
             it.copy(
                 title = newTitle,
                 blocks = updatedBlocks,
+                webImageMode = nextWebImageMode,
                 sourceType = if (parsed.isRichFormatted && it.sourceType == NoteSourceType.MANUAL) {
                     NoteSourceType.AI_PASTE
                 } else it.sourceType
             )
+        }
+        if (parsed.hasWebImages && nextWebImageMode == NoteWebImageMode.PENDING) {
+            showWebImagesPrompt = true
         }
 
         scope.launch {
@@ -281,6 +426,8 @@ fun NoteEditorScreen(
                 duration = SnackbarDuration.Short
             )
             if (res == SnackbarResult.ActionPerformed) {
+                showWebImagesPrompt = false
+                activeDownloadJob?.cancel()
                 undoSnapshot?.let { snap ->
                     val plainBlocks = snap.blocks.toMutableList().apply {
                         add(NoteBlock.Paragraph(text = plain.trim()))
@@ -309,7 +456,8 @@ fun NoteEditorScreen(
             newText.contains("```") ||
             newText.contains("|---") ||
             newText.contains("$$") ||
-            newText.contains("\\frac")
+            newText.contains("\\frac") ||
+            newText.contains("![")
         if (!looksStructured) return false
 
         val previous = draft
@@ -346,16 +494,29 @@ fun NoteEditorScreen(
             updated.add(NoteBlock.Paragraph())
         }
         val newTitle = if (promoteTitle) parsed.suggestedTitle.orEmpty() else draft.title
+        val nextWebImageMode = if (parsed.hasWebImages) {
+            when (latestWebImagePref) {
+                WebImagePastePreference.ASK -> NoteWebImageMode.PENDING
+                WebImagePastePreference.ALWAYS_LOAD -> NoteWebImageMode.SHOW
+                WebImagePastePreference.ALWAYS_HIDE -> NoteWebImageMode.HIDE
+            }
+        } else {
+            draft.webImageMode
+        }
 
         undoSnapshot = previous
         updateDraft {
             it.copy(
                 title = newTitle,
                 blocks = updated,
+                webImageMode = nextWebImageMode,
                 sourceType = if (it.sourceType == NoteSourceType.MANUAL) NoteSourceType.AI_PASTE else it.sourceType
             )
         }
         focusedBlockId = null
+        if (parsed.hasWebImages && nextWebImageMode == NoteWebImageMode.PENDING) {
+            showWebImagesPrompt = true
+        }
         scope.launch {
             val res = snackbarHostState.showSnackbar(
                 message = "${parsed.summaryLabel} automatically",
@@ -363,6 +524,8 @@ fun NoteEditorScreen(
                 duration = SnackbarDuration.Short
             )
             if (res == SnackbarResult.ActionPerformed) {
+                showWebImagesPrompt = false
+                activeDownloadJob?.cancel()
                 undoSnapshot?.let { snap ->
                     val reverted = snap.blocks.toMutableList()
                     if (blockIndex in reverted.indices) {
@@ -508,6 +671,32 @@ fun NoteEditorScreen(
                         onDismissRequest = { showOverflowMenu = false },
                         containerColor = colors.paperSurface
                     ) {
+                        if (draft.hasWebImages) {
+                            val currentlyShown = draft.webImageMode == NoteWebImageMode.SHOW
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (currentlyShown) {
+                                            "Hide web images (${draft.webImageCount})"
+                                        } else {
+                                            "Load web images (${draft.webImageCount})"
+                                        },
+                                        color = colors.inkPrimary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (currentlyShown) Icons.Rounded.HideImage else Icons.Rounded.Image,
+                                        contentDescription = null,
+                                        tint = colors.inkSecondary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    applyWebImageChoice(loadImages = !currentlyShown, rememberChoice = false)
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Export as PDF", color = colors.inkPrimary) },
                             leadingIcon = {
@@ -765,12 +954,19 @@ fun NoteEditorScreen(
                     }
                 }
 
-                // Subtle metadata row (Source pill + Folder pill) right below Note Title — never truncated
+                // Subtle metadata row (Source pill + Folder pill + Web images status pill) right below Note Title
                 val assignedFolder = folders.firstOrNull { it.id == draft.folderId }
-                if (draft.sourceType != NoteSourceType.MANUAL || assignedFolder != null) {
+                val showHiddenWebImagesChip = draft.hasWebImages && draft.webImageMode == NoteWebImageMode.HIDE
+                val showLoadingWebImagesChip = draft.hasWebImages &&
+                    draft.webImageMode == NoteWebImageMode.SHOW &&
+                    loadingImageIds.isNotEmpty()
+                if (draft.sourceType != NoteSourceType.MANUAL || assignedFolder != null || showHiddenWebImagesChip || showLoadingWebImagesChip) {
                     item(key = "note_meta_pills") {
                         Row(
-                            modifier = Modifier.padding(top = 2.dp, bottom = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(top = 2.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -798,20 +994,141 @@ fun NoteEditorScreen(
                                     )
                                 }
                             }
+                            if (showHiddenWebImagesChip) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.paperSurfaceVariant)
+                                        .border(1.dp, colors.hairlineBorder, RoundedCornerShape(10.dp))
+                                        .clickable(role = Role.Button) {
+                                            applyWebImageChoice(loadImages = true, rememberChoice = false)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.HideImage,
+                                        contentDescription = null,
+                                        tint = colors.inkMuted,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = "${draft.webImageCount} ${if (draft.webImageCount == 1) "image" else "images"} hidden · Show",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.inkSecondary
+                                    )
+                                }
+                            }
+                            if (showLoadingWebImagesChip) {
+                                val loadedCount = (draft.webImageCount - loadingImageIds.size).coerceAtLeast(0)
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.accentSoft)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        strokeWidth = 1.8.dp,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "Loading images ($loadedCount/${draft.webImageCount})…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.accent
+                                    )
+                                }
+                            }
                         }
                     }
+                }
+
+                // Inline gentle decision bar if user dismissed the Web Images sheet without choosing yet
+                if (draft.hasWebImages && draft.webImageMode == NoteWebImageMode.PENDING && !showWebImagesPrompt) {
+                    item(key = "pending_web_images_bar") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = colors.paperSurface,
+                            border = BorderStroke(1.dp, colors.hairlineBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${draft.webImageCount} web ${if (draft.webImageCount == 1) "image" else "images"} in this note",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.inkPrimary
+                                    )
+                                    Text(
+                                        text = "Load via internet or keep hidden",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.inkMuted
+                                    )
+                                }
+                                Surface(
+                                    onClick = { applyWebImageChoice(loadImages = false, rememberChoice = false) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = colors.paperSurfaceVariant,
+                                    border = BorderStroke(1.dp, colors.hairlineBorder)
+                                ) {
+                                    Text(
+                                        text = "Hide",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.inkSecondary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                    )
+                                }
+                                Surface(
+                                    onClick = { applyWebImageChoice(loadImages = true, rememberChoice = false) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = colors.accent
+                                ) {
+                                    Text(
+                                        text = "Load",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.onAccent,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Filter out hidden/pending web image blocks so hidden images leave zero blank gaps
+                val visibleEntries = draft.blocks.withIndex().filter { (_, blk) ->
+                    !(blk is NoteBlock.Image && blk.isWebImage && draft.webImageMode != NoteWebImageMode.SHOW)
                 }
 
                 // Rich Native Blocks with editorial block-aware vertical rhythm:
                 // generous space above headings, airy separation between paragraphs, tight sibling list groups
                 itemsIndexed(
-                    items = draft.blocks,
-                    key = { _, block -> block.id }
-                ) { index, block ->
+                    items = visibleEntries,
+                    key = { _, entry -> entry.value.id }
+                ) { visiblePos, entry ->
+                    val index = entry.index
+                    val block = entry.value
                     val isFocused = focusedBlockId == block.id
-                    val prevBlock = draft.blocks.getOrNull(index - 1)
+                    val prevBlock = visibleEntries.getOrNull(visiblePos - 1)?.value
                     val topGap = when {
-                        index == 0 -> 6.dp
+                        visiblePos == 0 -> 6.dp
                         block is NoteBlock.Heading -> when (block.level) {
                             1 -> 24.dp
                             else -> 20.dp
@@ -821,9 +1138,11 @@ fun NoteEditorScreen(
                         block is NoteBlock.ChecklistItem && prevBlock is NoteBlock.ChecklistItem -> 4.dp
                         prevBlock is NoteBlock.Heading -> 6.dp
                         block is NoteBlock.Annotation || block is NoteBlock.Table ||
-                            block is NoteBlock.Code || block is NoteBlock.MathFormula -> 14.dp
+                            block is NoteBlock.Code || block is NoteBlock.MathFormula ||
+                            block is NoteBlock.Image -> 14.dp
                         prevBlock is NoteBlock.Annotation || prevBlock is NoteBlock.Table ||
-                            prevBlock is NoteBlock.Code || prevBlock is NoteBlock.MathFormula -> 14.dp
+                            prevBlock is NoteBlock.Code || prevBlock is NoteBlock.MathFormula ||
+                            prevBlock is NoteBlock.Image -> 14.dp
                         else -> 14.dp
                     }
 
@@ -1317,7 +1636,11 @@ fun NoteEditorScreen(
                         }
 
                         is NoteBlock.Image -> {
-                            val file = File(block.localPath)
+                            val localFile = block.localPath.takeIf { it.isNotBlank() }?.let(::File)
+                            val hasLocalFile = localFile != null && localFile.exists()
+                            val isLoadingImg = loadingImageIds.contains(block.id)
+                            val imgError = failedImageErrors[block.id]
+
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1326,15 +1649,139 @@ fun NoteEditorScreen(
                                     .border(1.dp, colors.hairlineBorder, RoundedCornerShape(14.dp))
                                     .padding(8.dp)
                             ) {
-                                AsyncImage(
-                                    model = if (file.exists()) file else block.localPath,
-                                    contentDescription = block.caption.ifBlank { "Attached photo" },
-                                    contentScale = ContentScale.FillWidth,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 320.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                )
+                                when {
+                                    hasLocalFile -> {
+                                        AsyncImage(
+                                            model = localFile,
+                                            contentDescription = block.caption.ifBlank { "Attached photo" },
+                                            contentScale = ContentScale.FillWidth,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 360.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { previewImageBlock = block }
+                                        )
+                                    }
+                                    isLoadingImg -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(148.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(colors.paperSurfaceVariant),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    color = colors.accent,
+                                                    strokeWidth = 2.dp,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                                Text(
+                                                    text = "Loading image…",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = colors.inkMuted
+                                                )
+                                            }
+                                        }
+                                    }
+                                    imgError != null -> {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(colors.paperSurfaceVariant)
+                                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.BrokenImage,
+                                                contentDescription = null,
+                                                tint = colors.inkMuted,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Couldn't load image",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = colors.inkPrimary
+                                                )
+                                                Text(
+                                                    text = "Check your internet connection or try again.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.inkMuted
+                                                )
+                                            }
+                                            Surface(
+                                                onClick = { retrySingleWebImage(block) },
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = colors.accentSoft,
+                                                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.25f))
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Refresh,
+                                                        contentDescription = null,
+                                                        tint = colors.accent,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        text = "Retry",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = colors.accent
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    block.isWebImage -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(120.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(colors.paperSurfaceVariant)
+                                                .clickable { retrySingleWebImage(block) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Download,
+                                                    contentDescription = null,
+                                                    tint = colors.accent,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Text(
+                                                    text = "Tap to load image",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = colors.accent
+                                                )
+                                            }
+                                        }
+                                    }
+                                    else -> {
+                                        AsyncImage(
+                                            model = block.localPath,
+                                            contentDescription = block.caption.ifBlank { "Attached photo" },
+                                            contentScale = ContentScale.FillWidth,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 320.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                        )
+                                    }
+                                }
                                 Spacer(Modifier.height(6.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1513,7 +1960,224 @@ fun NoteEditorScreen(
             onDismiss = { showReadingSheet = false }
         )
     }
+
+    if (showWebImagesPrompt && draft.hasWebImages) {
+        WebImagesPromptSheet(
+            imageCount = draft.webImageCount,
+            onLoadImages = { rememberChoice ->
+                applyWebImageChoice(loadImages = true, rememberChoice = rememberChoice)
+            },
+            onHideImages = { rememberChoice ->
+                applyWebImageChoice(loadImages = false, rememberChoice = rememberChoice)
+            },
+            onDismiss = { showWebImagesPrompt = false }
+        )
+    }
+
+    previewImageBlock?.let { imgBlock ->
+        val imgFile = imgBlock.localPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
+        if (imgFile != null) {
+            ImagePreviewDialog(
+                imageFile = imgFile,
+                caption = imgBlock.caption,
+                onDismiss = { previewImageBlock = null }
+            )
+        } else {
+            previewImageBlock = null
+        }
+    }
     } // closes outer paper-texture Box
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WebImagesPromptSheet(
+    imageCount: Int,
+    onLoadImages: (rememberChoice: Boolean) -> Unit,
+    onHideImages: (rememberChoice: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = EditorialTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var rememberChoice by remember { mutableStateOf(false) }
+    val noun = if (imageCount == 1) "web image" else "web images"
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.paperSurface,
+        scrimColor = Color.Black.copy(alpha = 0.22f)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 22.dp, vertical = 6.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.accentSoft,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Load $imageCount $noun?",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = colors.inkPrimary
+                    )
+                    Text(
+                        text = "Found in your pasted note",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkMuted
+                    )
+                }
+            }
+
+            Text(
+                text = "Load them using your internet connection so they appear cleanly and stay saved offline, or hide all image links across the entire note for pure text reading.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkSecondary
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                EditorialPrimaryButton(
+                    text = if (imageCount == 1) "Load image" else "Load all $imageCount images",
+                    leadingIcon = Icons.Rounded.Download,
+                    onClick = { onLoadImages(rememberChoice) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                EditorialSecondaryButton(
+                    text = "Hide images in this note",
+                    leadingIcon = Icons.Rounded.HideImage,
+                    onClick = { onHideImages(rememberChoice) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.paperSurfaceVariant.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, colors.hairlineBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { rememberChoice = !rememberChoice }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Remember my choice",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.inkPrimary
+                        )
+                        Text(
+                            text = "Apply automatically to future pastes (changeable in Settings)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkMuted
+                        )
+                    }
+                    Switch(
+                        checked = rememberChoice,
+                        onCheckedChange = { rememberChoice = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onAccent,
+                            checkedTrackColor = colors.accent,
+                            uncheckedThumbColor = colors.inkMuted,
+                            uncheckedTrackColor = colors.paperSurfaceSubtle,
+                            uncheckedBorderColor = colors.hairlineBorder
+                        )
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun ImagePreviewDialog(
+    imageFile: File,
+    caption: String,
+    onDismiss: () -> Unit
+) {
+    val colors = EditorialTheme.colors
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.9f))
+                .clickable(onClick = onDismiss)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(14.dp)
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.14f))
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close image preview",
+                    tint = Color.White
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                AsyncImage(
+                    model = imageFile,
+                    contentDescription = caption.ifBlank { "Image preview" },
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 560.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+                if (caption.isNotBlank()) {
+                    Text(
+                        text = caption,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White.copy(alpha = 0.9f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.inkPrimary.copy(alpha = 0.5f))
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

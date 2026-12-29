@@ -12,6 +12,20 @@ enum class ThemePreference {
 }
 
 @Serializable
+enum class WebImagePastePreference {
+    ASK,
+    ALWAYS_LOAD,
+    ALWAYS_HIDE
+}
+
+@Serializable
+enum class NoteWebImageMode {
+    PENDING,
+    SHOW,
+    HIDE
+}
+
+@Serializable
 enum class SyncBackendType {
     SELF_HOSTED,
     SUPABASE
@@ -131,8 +145,12 @@ sealed class NoteBlock {
     data class Image(
         override val id: String = newBlockId(),
         val localPath: String = "",
-        val caption: String = ""
-    ) : NoteBlock()
+        val caption: String = "",
+        val remoteUrl: String = ""
+    ) : NoteBlock() {
+        val isWebImage: Boolean
+            get() = remoteUrl.isNotBlank()
+    }
 }
 
 @Serializable
@@ -160,6 +178,7 @@ data class NoteContentPayload(
     val pdfLocalPath: String? = null,
     val pdfPageCount: Int = 0,
     val pdfAnnotations: List<PdfAnnotation> = emptyList(),
+    val webImageMode: NoteWebImageMode = NoteWebImageMode.SHOW,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -178,11 +197,18 @@ data class Note(
     val pdfLocalPath: String? = null,
     val pdfPageCount: Int = 0,
     val pdfAnnotations: List<PdfAnnotation> = emptyList(),
+    val webImageMode: NoteWebImageMode = NoteWebImageMode.SHOW,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val syncVersion: Long = 1L,
     val isDirty: Boolean = true
 ) {
+    val webImageCount: Int
+        get() = blocks.count { it is NoteBlock.Image && it.isWebImage }
+
+    val hasWebImages: Boolean
+        get() = webImageCount > 0
+
     fun toPayload(): NoteContentPayload = NoteContentPayload(
         title = title,
         blocks = blocks,
@@ -196,6 +222,7 @@ data class Note(
         pdfLocalPath = pdfLocalPath,
         pdfPageCount = pdfPageCount,
         pdfAnnotations = pdfAnnotations,
+        webImageMode = webImageMode,
         createdAt = createdAt,
         updatedAt = updatedAt
     )
@@ -226,7 +253,10 @@ data class Note(
                 is NoteBlock.Table -> "Table (${block.headers.size} columns, ${block.rows.size} rows)"
                 is NoteBlock.Code -> if (block.language.isNotBlank()) "${block.language} snippet" else "Code snippet"
                 is NoteBlock.MathFormula -> block.latex
-                is NoteBlock.Image -> block.caption.ifBlank { "Photo attachment" }
+                is NoteBlock.Image -> {
+                    if (block.isWebImage && webImageMode != NoteWebImageMode.SHOW) ""
+                    else block.caption.ifBlank { "Photo attachment" }
+                }
                 is NoteBlock.Divider -> ""
             }.trim()
             if (chunk.isNotEmpty()) {
@@ -243,7 +273,9 @@ data class Note(
             .replace(Regex("==(.*?)=="), "$1")
             .replace(Regex("`([^`]+)`"), "$1")
             .replace(Regex("\\*([^\\s*](?:[^*\n]*?[^\\s*])?)\\*"), "$1")
+            .replace(Regex("!\\[([^]]*)]\\([^)]+\\)"), "")
             .replace(Regex("\\[([^]]+)]\\([^)]+\\)"), "$1")
+            .replace(Regex("\\\\([.\\-+!#])"), "$1")
             .replace(Regex("\\\\\\((.+?)\\\\\\)"), "$1")
             .trim()
         return if (clean.length > maxChars) clean.take(maxChars).trimEnd() + "…" else clean
@@ -266,7 +298,11 @@ data class Note(
                 }
                 is NoteBlock.Code -> append(block.language).append(' ').append(block.code)
                 is NoteBlock.MathFormula -> append(block.latex)
-                is NoteBlock.Image -> append(block.caption)
+                is NoteBlock.Image -> {
+                    if (!block.isWebImage || webImageMode == NoteWebImageMode.SHOW) {
+                        append(block.caption)
+                    }
+                }
                 is NoteBlock.Divider -> {}
             }
             append('\n')
@@ -294,6 +330,7 @@ data class Note(
             pdfLocalPath = payload.pdfLocalPath,
             pdfPageCount = payload.pdfPageCount,
             pdfAnnotations = payload.pdfAnnotations,
+            webImageMode = payload.webImageMode,
             createdAt = payload.createdAt,
             updatedAt = payload.updatedAt,
             syncVersion = syncVersion,

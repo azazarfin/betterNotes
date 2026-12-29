@@ -227,4 +227,104 @@ class AiSmartPasteParserTest {
         assertTrue(readable.contains("²"))
         assertTrue(!readable.contains("\\"))
     }
+
+    @Test
+    fun parsesChatGptOpenAiWebImagesAndUnescapesNumberedBackslashes() {
+        val sample = """
+            ### SOW-222: Social Policy and Planning
+
+            ### 4\. Scope or Areas of Social Policy
+
+            Scope means the different areas covered by Social Policy.
+
+            ![Paying Forward and Investing in Children Now | UNICEF Bangladesh](https://images.openai.com/static-rsc-4/example1?purpose=fullsize)
+
+            1\. Education Policy
+
+            Ensuring educational opportunities for everyone.
+
+            ![আরও ৪ লাখ প্রবীণ বয়স্ক ভাতা পাবেন](https://images.openai.com/static-rsc-4/example2?purpose=fullsize)
+
+            2\. Health Policy
+
+            Note: Your uploaded slide shows the heading of the formulation process.
+        """.trimIndent()
+
+        val result = AiSmartPasteParser.parseMarkdown(sample)
+        assertTrue(result.isRichFormatted)
+        assertTrue(result.hasWebImages)
+        assertEquals(2, result.webImageCount)
+        assertEquals("SOW-222: Social Policy and Planning", result.suggestedTitle)
+
+        val headings = result.blocks.filterIsInstance<NoteBlock.Heading>()
+        assertTrue(headings.any { it.text == "4. Scope or Areas of Social Policy" })
+        assertTrue(headings.none { it.text.contains("\\.") })
+
+        val images = result.blocks.filterIsInstance<NoteBlock.Image>()
+        assertEquals(2, images.size)
+        assertEquals("Paying Forward and Investing in Children Now | UNICEF Bangladesh", images[0].caption)
+        assertEquals("https://images.openai.com/static-rsc-4/example1?purpose=fullsize", images[0].remoteUrl)
+        assertEquals("", images[0].localPath)
+        assertEquals("আরও ৪ লাখ প্রবীণ বয়স্ক ভাতা পাবেন", images[1].caption)
+
+        val numbered = result.blocks.filterIsInstance<NoteBlock.NumberedItem>()
+        assertEquals(2, numbered.size)
+        assertEquals(1, numbered[0].number)
+        assertEquals("Education Policy", numbered[0].text)
+        assertEquals(2, numbered[1].number)
+        assertEquals("Health Policy", numbered[1].text)
+
+        assertTrue(result.blocks.any { it is NoteBlock.Annotation && it.kind == AnnotationKind.NOTE })
+    }
+
+    @Test
+    fun parsesHtmlImagesAndBlocksUnsafeNonHttpImageSchemes() {
+        val html = """
+            <div>
+              <p>Diagram below:</p>
+              <img alt="Water Cycle" src="https://example.com/water.png?a=1&amp;b=2" />
+              <img src="file:///etc/passwd" alt="Secret" />
+            </div>
+        """.trimIndent()
+
+        val result = AiSmartPasteParser.parseClipboard("Diagram below:", html)
+        val images = result.blocks.filterIsInstance<NoteBlock.Image>()
+        assertEquals(1, images.size)
+        assertEquals("Water Cycle", images[0].caption)
+        assertEquals("https://example.com/water.png?a=1&b=2", images[0].remoteUrl)
+
+        val unsafeMd = "![leak](file:///data/local/secret.png)\n![xss](javascript:alert(1))"
+        val unsafeRes = AiSmartPasteParser.parseMarkdown(unsafeMd)
+        assertEquals(0, unsafeRes.blocks.filterIsInstance<NoteBlock.Image>().size)
+    }
+
+    @Test
+    fun upgradesLegacySavedBlocksWithRawWebImagesAndEscapedNumbers() {
+        val legacyBlocks = listOf(
+            NoteBlock.Heading(id = "h1", level = 3, text = "4\\. Scope or Areas"),
+            NoteBlock.Paragraph(
+                id = "p1",
+                text = "![UNICEF Banner](https://images.openai.com/static-rsc-4/abc?purpose=fullsize)"
+            ),
+            NoteBlock.Paragraph(id = "p2", text = "1\\. Education Policy")
+        )
+
+        val upgraded = AiSmartPasteParser.upgradeLegacyBlocksIfNeeded(legacyBlocks)
+        assertTrue(upgraded != null)
+        assertEquals("4. Scope or Areas", (upgraded!![0] as NoteBlock.Heading).text)
+        val img = upgraded[1] as NoteBlock.Image
+        assertEquals("p1", img.id)
+        assertEquals("UNICEF Banner", img.caption)
+        assertEquals("https://images.openai.com/static-rsc-4/abc?purpose=fullsize", img.remoteUrl)
+        val num = upgraded[2] as NoteBlock.NumberedItem
+        assertEquals(1, num.number)
+        assertEquals("Education Policy", num.text)
+    }
+
+    @Test
+    fun unescapeMarkdownPreservesInlineCodeAndLatexMath() {
+        val input = """1\. Use `foo\.bar` and formula $\frac{1}{2} + \alpha$ plus \(x + 1\) cleanly\."""
+        val cleaned = AiSmartPasteParser.unescapeMarkdownText(input)
+        assertEquals("""1. Use `foo\.bar` and formula $\frac{1}{2} + \alpha$ plus \(x + 1\) cleanly.""", cleaned)
+    }
 }

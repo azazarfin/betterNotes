@@ -319,7 +319,11 @@ private fun BetterNotesRoot(
                             isAccountEncrypted = !lockState.isDeviceOnly,
                             showKeyboardCueHint = settings.showKeyboardCueHint,
                             readingSettings = settings.readingSettings,
+                            webImagePastePreference = settings.webImagePastePreference,
                             onUpdateReadingSettings = viewModel::updateReadingSettings,
+                            onUpdateWebImagePastePreference = viewModel::setWebImagePastePreference,
+                            onDownloadWebImage = viewModel::downloadWebImage,
+                            onDownloadMissingWebImages = viewModel::downloadMissingWebImages,
                             onDismissCueHint = viewModel::dismissCueHint,
                             onSaveNote = viewModel::saveNote,
                             onAttachImage = viewModel::attachImage,
@@ -359,6 +363,7 @@ private fun BetterNotesRoot(
                         accountEmail = lockState.email,
                         syncStatus = syncStatus,
                         onSetTheme = viewModel::setThemePreference,
+                        onSetWebImagePastePreference = viewModel::setWebImagePastePreference,
                         onToggleBiometrics = { enable ->
                             if (enable) {
                                 onPromptBiometric { viewModel.setBiometricUnlock(true) }
