@@ -1,0 +1,12 @@
+services:
+  betternotes-sync:
+    build: .
+    container_name: betternotes-sync
+    ports:
+      - "8787:8787"
+    volumes:
+      - betternotes_data:/data
+    restart: unless-stopped
+
+volumes:
+  betternotes_data:

@@ -1,0 +1,14 @@
+{
+  "name": "betternotes-sync-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-knowledge end-to-end encrypted sync server for BetterNotes Android app",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

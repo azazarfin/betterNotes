@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Warm Editorial folded folio sheet -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#1C1917"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:pathData="M34,26 L62,26 L74,38 L74,82 L34,82 Z" />
+    <!-- Folded corner -->
+    <path
+        android:fillColor="#F2ECE1"
+        android:strokeColor="#1C1917"
+        android:strokeWidth="2.2"
+        android:strokeLineJoin="round"
+        android:pathData="M62,26 L62,38 L74,38 Z" />
+    <!-- Editorial lines -->
+    <path
+        android:strokeColor="#B45309"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M42,46 L58,46" />
+    <path
+        android:strokeColor="#57534E"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M42,56 L66,56 M42,64 L64,64 M42,72 L56,72" />
+</vector>

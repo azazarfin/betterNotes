@@ -1,0 +1,52 @@
+# Gradle & Android build outputs
+.gradle/
+build/
+app/build/
+.kotlin/
+captures/
+.cxx/
+.externalNativeBuild/
+*.hprof
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# Local machine configuration
+local.properties
+
+# Signing keys, keystores, and secrets (NEVER commit!)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+keystore.properties
+signing.properties
+secrets.properties
+google-services.json
+service-account*.json
+.env
+.env.*
+!.env.example
+
+# Self-hosted sync server runtime database & backups
+server/data/
+server/node_modules/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.sql.gz
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.bak*

@@ -1,0 +1,207 @@
+name: Release Android App
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (SemVer, e.g. 1.0.0 or 1.1.0-rc.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version & monotonic versionCode
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.version }}"
+            RAW="${RAW#v}"
+            TAG="v${RAW}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            RAW="${TAG#v}"
+          fi
+
+          if [[ ! "$RAW" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-([a-zA-Z0-9]+)\.?([0-9]+)?)?$ ]]; then
+            echo "::error::Version '$RAW' must follow SemVer (e.g. 1.0.0 or 1.1.0-rc.1)."
+            exit 1
+          fi
+
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          PRERELEASE="${BASH_REMATCH[4]}"
+          PRE_NUM="${BASH_REMATCH[6]:-1}"
+
+          if [ "$MINOR" -gt 99 ] || [ "$PATCH" -gt 99 ]; then
+            echo "::error::MINOR and PATCH must be <= 99 for deterministic versionCode encoding."
+            exit 1
+          fi
+
+          if [ -n "$PRERELEASE" ]; then
+            STAGE=$(( PRE_NUM > 98 ? 98 : (PRE_NUM < 1 ? 1 : PRE_NUM) ))
+            IS_PRE="true"
+          else
+            STAGE=99
+            IS_PRE="false"
+          fi
+
+          VERSION_CODE=$(( MAJOR * 1000000 + MINOR * 10000 + PATCH * 100 + STAGE ))
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${RAW}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG} versionName=${RAW} versionCode=${VERSION_CODE} prerelease=${IS_PRE}"
+
+      - name: Verify signing secrets are configured
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          [ -z "$KEYSTORE_B64" ] && missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "$KEYSTORE_PASS" ] && missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "$KEY_ALIAS" ] && missing+=("ANDROID_KEY_ALIAS")
+          [ -z "$KEY_PASS" ] && missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Secrets for continuous Android signing: ${missing[*]}"
+            echo "See RELEASING.md for setup instructions."
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests before signing
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Decode release keystore outside workspace
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/betternotes-release.jks"
+          chmod 600 "$RUNNER_TEMP/betternotes-release.jks"
+
+      - name: Build signed Release APK and AAB
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/betternotes-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BETTERNOTES_SYNC_URL: ${{ secrets.BETTERNOTES_SYNC_URL || vars.BETTERNOTES_SYNC_URL || '' }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+        run: |
+          ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+
+      - name: Verify APK signature & signing continuity
+        id: signcheck
+        env:
+          EXPECTED_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 || vars.ANDROID_SIGNING_CERT_SHA256 || '' }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          mkdir -p "$OUT_DIR"
+
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Signed APK not found at $APK_SRC"
+            exit 1
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools"
+            exit 1
+          fi
+
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_SRC")"
+          echo "$VERIFY_OUT"
+
+          ACTUAL_SHA256="$(printf '%s\n' "$VERIFY_OUT" | awk '/certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          if [ -z "$ACTUAL_SHA256" ]; then
+            echo "::error::Failed to extract signing certificate SHA-256 fingerprint"
+            exit 1
+          fi
+
+          if [ -n "$EXPECTED_SHA256" ]; then
+            CLEAN_EXPECTED="$(printf '%s' "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            if [ "$ACTUAL_SHA256" != "$CLEAN_EXPECTED" ]; then
+              echo "::error::SIGNING CERTIFICATE MISMATCH! Expected $CLEAN_EXPECTED but APK was signed with $ACTUAL_SHA256."
+              echo "::error::Aborting release to protect users from broken in-place updates."
+              exit 1
+            fi
+            echo "Continuous signing fingerprint verified: $ACTUAL_SHA256"
+          else
+            echo "Tip: Set variable ANDROID_SIGNING_CERT_SHA256=$ACTUAL_SHA256 to lock signing continuity in CI."
+          fi
+
+          APK_NAME="BetterNotes-v${VERSION_NAME}.apk"
+          AAB_NAME="BetterNotes-v${VERSION_NAME}.aab"
+          cp "$APK_SRC" "$OUT_DIR/$APK_NAME"
+          cp "$AAB_SRC" "$OUT_DIR/$AAB_NAME"
+
+          (
+            cd "$OUT_DIR"
+            sha256sum "$APK_NAME" > SHA256SUMS.txt
+          )
+
+          echo "apk_path=$OUT_DIR/$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "aab_path=$OUT_DIR/$AAB_NAME" >> "$GITHUB_OUTPUT"
+          echo "sums_path=$OUT_DIR/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=$ACTUAL_SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/betternotes-release.jks"
+
+      - name: Upload AAB build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterNotes-v${{ steps.ver.outputs.version_name }}-aab
+          path: ${{ steps.signcheck.outputs.aab_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: BetterNotes ${{ steps.ver.outputs.tag }}
+          prerelease: ${{ steps.ver.outputs.is_prerelease }}
+          generate_release_notes: true
+          body: |
+            ### Install / Update on Android
+            - Download **`BetterNotes-v${{ steps.ver.outputs.version_name }}.apk`** below and tap to install.
+            - Signed with the permanent BetterNotes release key — updates install directly over previous release versions without losing your notes.
+
+            **Version code:** `${{ steps.ver.outputs.version_code }}`
+            **Signing certificate SHA-256:** `${{ steps.signcheck.outputs.cert_sha256 }}`
+          files: |
+            ${{ steps.signcheck.outputs.apk_path }}
+            ${{ steps.signcheck.outputs.sums_path }}
