@@ -18,6 +18,7 @@ data class RegisterVaultRequest(
 @Serializable
 data class AuthSessionResponse(
     val token: String,
+    val refreshToken: String = "",
     val userId: String,
     val email: String,
     val kdfSalt: String = "",
@@ -75,7 +76,8 @@ data class SyncBatchRequest(
 data class SyncBatchResponse(
     val serverTime: Long,
     val notes: List<SyncEnvelopeDto>,
-    val folders: List<SyncEnvelopeDto>
+    val folders: List<SyncEnvelopeDto>,
+    val hasMore: Boolean = false
 )
 
 class SyncException(message: String, val httpCode: Int = 0) : Exception(message)
@@ -87,6 +89,7 @@ interface SyncBackend {
     suspend fun login(email: String, authKey: String): AuthSessionResponse
     suspend fun fetchRecoveryBundle(email: String): RecoveryBundleResponse
     suspend fun recoverAccount(request: RecoverVaultRequest): AuthSessionResponse
+    suspend fun refreshSession(refreshToken: String): Pair<String, String>? = null
     suspend fun logout(token: String)
     suspend fun sync(token: String, userId: String, batch: SyncBatchRequest): SyncBatchResponse
 }

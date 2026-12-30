@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -66,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -84,11 +86,14 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.createBitmap
 import com.betternotes.app.domain.io.NoteExporter
 import com.betternotes.app.domain.model.Note
 import com.betternotes.app.domain.model.PdfAnnotation
@@ -96,7 +101,9 @@ import com.betternotes.app.domain.parser.KeyboardCueDetector
 import com.betternotes.app.ui.components.EditorialPrimaryButton
 import com.betternotes.app.ui.components.annotationIcon
 import com.betternotes.app.ui.theme.EditorialTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -104,49 +111,88 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
 
-private class SafePdfRendererHolder(filePath: String) {
-    val mutex = Mutex()
-    private val pfd: ParcelFileDescriptor?
+/**
+ * Memory-bounded, mutex-synchronized PDF renderer holder.
+ * - Opened off the main thread.
+ * - Caches rendered page bitmaps in an [LruCache] capped to 1/8th heap (max 32 MB) so scrolling
+ *   or zooming multi-page PDFs never triggers OOM.
+ * - Coordinates native teardown with [mutex] so closing while a page is mid-render never crashes.
+ */
+private class SafePdfRendererHolder private constructor(
+    private val pfd: ParcelFileDescriptor?,
     private val renderer: PdfRenderer?
-    @Volatile private var closed = false
-    val pageCount: Int
+) {
+    private val mutex = Mutex()
+    private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    init {
-        val file = File(filePath)
-        val opened = if (file.exists()) {
-            runCatching {
-                val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                val r = PdfRenderer(fd)
-                fd to r
-            }.getOrNull()
-        } else null
-        pfd = opened?.first
-        renderer = opened?.second
-        pageCount = renderer?.pageCount ?: 0
+    @Volatile
+    private var closed = false
+
+    val pageCount: Int = renderer?.pageCount ?: 0
+
+    private val bitmapCache: LruCache<String, Bitmap> = run {
+        val maxKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 8L)
+            .coerceIn(8 * 1024L, 32 * 1024L)
+            .toInt()
+        object : LruCache<String, Bitmap>(maxKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
     }
 
     suspend fun renderPage(index: Int, targetWidthPx: Int): Bitmap? = withContext(Dispatchers.IO) {
         val r = renderer ?: return@withContext null
         if (closed || index !in 0 until pageCount) return@withContext null
+        val cacheKey = "${index}_$targetWidthPx"
+        bitmapCache.get(cacheKey)?.let { cached ->
+            if (!cached.isRecycled) return@withContext cached
+        }
         mutex.withLock {
             if (closed) return@withLock null
+            bitmapCache.get(cacheKey)?.let { cached ->
+                if (!cached.isRecycled) return@withLock cached
+            }
             runCatching {
                 r.openPage(index).use { page ->
-                    val scale = targetWidthPx.toFloat() / page.width.coerceAtLeast(1)
-                    val heightPx = (page.height * scale).roundToInt().coerceAtLeast(1)
-                    val bmp = Bitmap.createBitmap(targetWidthPx, heightPx, Bitmap.Config.ARGB_8888)
+                    val safeW = targetWidthPx.coerceIn(320, MAX_RENDER_WIDTH_PX)
+                    val scale = safeW.toFloat() / page.width.coerceAtLeast(1)
+                    val heightPx = (page.height * scale).roundToInt().coerceIn(1, MAX_RENDER_HEIGHT_PX)
+                    val bmp = createBitmap(safeW, heightPx, Bitmap.Config.ARGB_8888)
                     bmp.eraseColor(AndroidColor.WHITE)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmapCache.put(cacheKey, bmp)
                     bmp
                 }
             }.getOrNull()
         }
     }
 
-    fun close() {
+    fun closeAsync() {
         closed = true
-        runCatching { renderer?.close() }
-        runCatching { pfd?.close() }
+        closeScope.launch {
+            mutex.withLock {
+                bitmapCache.evictAll()
+                runCatching { renderer?.close() }
+                runCatching { pfd?.close() }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_RENDER_WIDTH_PX = 1600
+        private const val MAX_RENDER_HEIGHT_PX = 2800
+
+        suspend fun open(filePath: String): SafePdfRendererHolder = withContext(Dispatchers.IO) {
+            val file = File(filePath)
+            val opened = if (file.exists()) {
+                runCatching {
+                    val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    val r = PdfRenderer(fd)
+                    fd to r
+                }.getOrNull()
+            } else null
+            SafePdfRendererHolder(opened?.first, opened?.second)
+        }
     }
 }
 
@@ -171,7 +217,6 @@ fun PdfReaderScreen(
     var showAnnotationsSheet by remember { mutableStateOf(false) }
     var selectedAnnotation by remember { mutableStateOf<PdfAnnotation?>(null) }
 
-    // Pending keyboard annotation composer (triggered by tapping any page or "+ Annotate")
     var composerPageIndex by remember { mutableIntStateOf(-1) }
     var composerX by remember { mutableFloatStateOf(0.5f) }
     var composerY by remember { mutableFloatStateOf(0.25f) }
@@ -184,15 +229,35 @@ fun PdfReaderScreen(
         }
     }
 
-    val holder = remember(draft.pdfLocalPath) {
-        draft.pdfLocalPath?.let { SafePdfRendererHolder(it) }
+    // Open PdfRenderer off the Main thread
+    val holderState = produceState<Pair<Boolean, SafePdfRendererHolder?>>(
+        initialValue = true to null,
+        key1 = draft.pdfLocalPath
+    ) {
+        val path = draft.pdfLocalPath
+        value = if (path.isNullOrBlank()) {
+            false to null
+        } else {
+            false to SafePdfRendererHolder.open(path)
+        }
     }
+    val isLoadingDocument = holderState.value.first
+    val holder = holderState.value.second
+
     DisposableEffect(holder) {
-        onDispose { holder?.close() }
+        onDispose { holder?.closeAsync() }
     }
 
     val totalPages = holder?.pageCount ?: draft.pdfPageCount
-    val currentVisiblePage = (listState.firstVisibleItemIndex + 1).coerceIn(1, totalPages.coerceAtLeast(1))
+    val currentVisiblePage by remember(totalPages) {
+        derivedStateOf {
+            (listState.firstVisibleItemIndex + 1).coerceIn(1, totalPages.coerceAtLeast(1))
+        }
+    }
+
+    val screenWidthPx = with(LocalDensity.current) {
+        LocalConfiguration.current.screenWidthDp.dp.toPx()
+    }.roundToInt().coerceIn(540, 1200)
 
     fun commitAnnotation() {
         val raw = composerText.trim()
@@ -326,7 +391,6 @@ fun PdfReaderScreen(
             ) {
                 HorizontalDivider(color = colors.hairlineBorder)
                 if (composerPageIndex >= 0) {
-                    // Instant keyboard-cue annotation input bar!
                     val (liveKind, _) = KeyboardCueDetector.parsePdfAnnotationInput(composerText)
                     val tone = colors.toneFor(liveKind)
                     Column(
@@ -461,7 +525,16 @@ fun PdfReaderScreen(
             }
         }
     ) { innerPadding ->
-        if (holder == null || totalPages == 0) {
+        if (isLoadingDocument) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = colors.accent)
+            }
+        } else if (holder == null || totalPages == 0) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -503,6 +576,7 @@ fun PdfReaderScreen(
                     PdfPageCard(
                         holder = holder,
                         pageIndex = pageIndex,
+                        baseWidthPx = screenWidthPx,
                         zoomScale = zoomScale,
                         annotations = pageAnnotations,
                         onTapPage = { xFrac, yFrac ->
@@ -517,7 +591,6 @@ fun PdfReaderScreen(
         }
     }
 
-    // Selected Annotation Inspector Sheet
     selectedAnnotation?.let { ann ->
         val tone = colors.toneFor(ann.kind)
         ModalBottomSheet(
@@ -574,7 +647,6 @@ fun PdfReaderScreen(
         }
     }
 
-    // All Annotations Sheet
     if (showAnnotationsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showAnnotationsSheet = false },
@@ -649,6 +721,7 @@ fun PdfReaderScreen(
 private fun PdfPageCard(
     holder: SafePdfRendererHolder,
     pageIndex: Int,
+    baseWidthPx: Int,
     zoomScale: Float,
     annotations: List<PdfAnnotation>,
     onTapPage: (Float, Float) -> Unit,
@@ -656,7 +729,7 @@ private fun PdfPageCard(
 ) {
     val colors = EditorialTheme.colors
     val clampedZoom = zoomScale.coerceIn(0.85f, 1.8f)
-    val targetWidth = (1080 * clampedZoom).roundToInt()
+    val targetWidth = (baseWidthPx * clampedZoom).roundToInt().coerceIn(540, 1600)
 
     var bmp by remember(holder, pageIndex) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(holder, pageIndex, targetWidth) {
@@ -674,7 +747,7 @@ private fun PdfPageCard(
             modifier = Modifier.padding(start = 4.dp)
         )
 
-        val currentBmp = bmp
+        val currentBmp = bmp?.takeIf { !it.isRecycled }
         val aspect = if (currentBmp != null && currentBmp.height > 0) {
             currentBmp.width.toFloat() / currentBmp.height.toFloat()
         } else 0.707f
@@ -723,7 +796,6 @@ private fun PdfPageCard(
                         }
                     }
 
-                    // Pinned editorial annotation markers right on the page
                     val widthPx = constraints.maxWidth.toFloat()
                     val heightPx = constraints.maxHeight.toFloat()
                     annotations.forEach { ann ->

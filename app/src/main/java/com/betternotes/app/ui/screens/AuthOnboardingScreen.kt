@@ -1,5 +1,11 @@
 package com.betternotes.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -53,9 +59,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -63,6 +68,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.betternotes.app.data.crypto.VaultCrypto
 import com.betternotes.app.data.local.AppSettings
 import com.betternotes.app.data.repository.SignUpSuccess
 import com.betternotes.app.domain.model.SyncBackendType
@@ -259,7 +265,11 @@ fun AuthOnboardingScreen(
                                         password = it
                                         onClearError()
                                     },
-                                    placeholder = if (tab == AuthTab.SIGN_UP) "At least 6 characters" else "Enter your password",
+                                    placeholder = if (tab == AuthTab.SIGN_UP || tab == AuthTab.RECOVER) {
+                                        "At least ${VaultCrypto.MIN_NEW_PASSWORD_LENGTH} characters"
+                                    } else {
+                                        "Enter your password"
+                                    },
                                     keyboardType = KeyboardType.Password,
                                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                                     trailingIcon = {
@@ -334,7 +344,8 @@ fun AuthOnboardingScreen(
                                                 AuthTab.RECOVER -> onRecoverAccount(email, recoveryKeyInput, password)
                                             }
                                         },
-                                        enabled = email.isNotBlank() && password.length >= 6 &&
+                                        enabled = email.isNotBlank() &&
+                                            (if (tab == AuthTab.SIGN_IN) password.isNotBlank() else password.length >= VaultCrypto.MIN_NEW_PASSWORD_LENGTH) &&
                                             (tab != AuthTab.RECOVER || recoveryKeyInput.isNotBlank()),
                                         modifier = Modifier.fillMaxWidth()
                                     )
@@ -451,7 +462,7 @@ private fun RecoveryKeyHandoffView(
     onContinue: () -> Unit
 ) {
     val colors = EditorialTheme.colors
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -534,7 +545,15 @@ private fun RecoveryKeyHandoffView(
                 text = if (copied) "Copied to clipboard" else "Copy recovery code",
                 leadingIcon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                 onClick = {
-                    clipboard.setText(AnnotatedString(success.recoveryKey))
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = ClipData.newPlainText("BetterNotes Recovery Key", success.recoveryKey).apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            description.extras = PersistableBundle().apply {
+                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                        }
+                    }
+                    cm?.setPrimaryClip(clip)
                     copied = true
                 },
                 modifier = Modifier.fillMaxWidth()

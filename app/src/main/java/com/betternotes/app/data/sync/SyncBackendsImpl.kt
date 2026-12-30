@@ -13,11 +13,14 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -27,11 +30,20 @@ private val syncJson = Json {
     encodeDefaults = true
 }
 
-private fun sharedOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(10, TimeUnit.SECONDS)
-    .readTimeout(20, TimeUnit.SECONDS)
-    .writeTimeout(20, TimeUnit.SECONDS)
-    .build()
+/**
+ * Process-wide singleton OkHttpClient for sync traffic so HTTP/2, TLS sessions,
+ * connection pool, and dispatcher threads are properly reused across sync batches.
+ */
+val sharedSyncHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(5, 2, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+}
 
 @Serializable
 private data class ErrorBody(val error: String? = null, val msg: String? = null, val message: String? = null)
@@ -47,7 +59,7 @@ private data class LoginRequest(val email: String, val authKey: String)
  */
 class SelfHostedSyncBackend(
     private val baseUrl: String,
-    private val client: OkHttpClient = sharedOkHttpClient()
+    private val client: OkHttpClient = sharedSyncHttpClient
 ) : SyncBackend {
 
     private val cleanBase = baseUrl.trim().trimEnd('/')
@@ -102,7 +114,13 @@ class SelfHostedSyncBackend(
         val serverTime = obj["serverTime"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
         val notes = parseEnvelopeList(obj["notes"]?.jsonArray)
         val folders = parseEnvelopeList(obj["folders"]?.jsonArray)
-        return SyncBatchResponse(serverTime = serverTime, notes = notes, folders = folders)
+        val hasMore = obj["hasMore"]?.jsonPrimitive?.booleanOrNull ?: false
+        return SyncBatchResponse(
+            serverTime = serverTime,
+            notes = notes,
+            folders = folders,
+            hasMore = hasMore
+        )
     }
 
     private fun parseEnvelopeList(array: JsonArray?): List<SyncEnvelopeDto> {
@@ -153,7 +171,7 @@ class SelfHostedSyncBackend(
                 }
             } catch (e: SyncException) {
                 throw e
-            } catch (e: IOException) {
+            } catch (_: IOException) {
                 throw SyncException("Could not connect to sync server at $cleanBase. Check your connection or server address.")
             }
         }
@@ -166,7 +184,7 @@ class SelfHostedSyncBackend(
 class SupabaseSyncBackend(
     private val projectUrl: String,
     private val anonKey: String,
-    private val client: OkHttpClient = sharedOkHttpClient()
+    private val client: OkHttpClient = sharedSyncHttpClient
 ) : SyncBackend {
 
     private val cleanUrl = projectUrl.trim().trimEnd('/')
@@ -175,10 +193,13 @@ class SupabaseSyncBackend(
         if (cleanUrl.isBlank() || anonKey.isBlank()) {
             throw SyncException("Enter your Supabase Project URL and Anon Key in Settings first.")
         }
+        if (!cleanUrl.startsWith("https://")) {
+            throw SyncException("Supabase Project URL must use HTTPS.")
+        }
     }
 
     override suspend fun healthCheck(): Boolean = withContext(Dispatchers.IO) {
-        if (cleanUrl.isBlank() || anonKey.isBlank()) return@withContext false
+        if (cleanUrl.isBlank() || anonKey.isBlank() || !cleanUrl.startsWith("https://")) return@withContext false
         runCatching {
             val req = Request.Builder()
                 .url("$cleanUrl/auth/v1/health")
@@ -203,6 +224,7 @@ class SupabaseSyncBackend(
             val root = syncJson.parseToJsonElement(signupRaw).jsonObject
             val token = root["access_token"]?.jsonPrimitive?.contentOrNull
                 ?: throw SyncException("Account created. Please confirm your email in Supabase or disable email confirmation for instant sign-in.")
+            val refreshToken = root["refresh_token"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val userId = root["user"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
                 ?: throw SyncException("Could not read Supabase user id.")
 
@@ -226,6 +248,7 @@ class SupabaseSyncBackend(
             )
             AuthSessionResponse(
                 token = token,
+                refreshToken = refreshToken,
                 userId = userId,
                 email = request.email,
                 kdfSalt = request.kdfSalt,
@@ -238,8 +261,8 @@ class SupabaseSyncBackend(
         }
 
     override suspend fun fetchSalt(email: String): SaltResponse {
-        // In Supabase mode, we use a deterministic domain-separated salt derived from email
-        // for the auth login password, then load the random vault kdf_salt from user_vaults via RLS.
+        // Deterministic domain-separated salt ONLY for deriving the Supabase Auth login password.
+        // Vault key wrapping uses a separate random per-user kdf_salt stored in user_vaults under RLS.
         val deterministicSalt = java.util.Base64.getEncoder().encodeToString(
             java.security.MessageDigest.getInstance("SHA-256")
                 .digest("betternotes-supabase-salt:${email.trim().lowercase()}".toByteArray())
@@ -262,12 +285,14 @@ class SupabaseSyncBackend(
             val root = syncJson.parseToJsonElement(raw).jsonObject
             val token = root["access_token"]?.jsonPrimitive?.contentOrNull
                 ?: throw SyncException("Incorrect email or password.")
+            val refreshToken = root["refresh_token"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val userId = root["user"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
                 ?: throw SyncException("Could not load account profile.")
+            val encodedUid = URLEncoder.encode(userId, StandardCharsets.UTF_8.name())
 
             val vaultRaw = exec(
                 Request.Builder()
-                    .url("$cleanUrl/rest/v1/user_vaults?user_id=eq.$userId&select=*")
+                    .url("$cleanUrl/rest/v1/user_vaults?user_id=eq.$encodedUid&select=*")
                     .header("apikey", anonKey)
                     .header("Authorization", "Bearer $token")
                     .get()
@@ -279,6 +304,7 @@ class SupabaseSyncBackend(
 
             AuthSessionResponse(
                 token = token,
+                refreshToken = refreshToken,
                 userId = userId,
                 email = email,
                 kdfSalt = row["kdf_salt"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -290,8 +316,28 @@ class SupabaseSyncBackend(
             )
         }
 
+    override suspend fun refreshSession(refreshToken: String): Pair<String, String>? =
+        withContext(Dispatchers.IO) {
+            if (refreshToken.isBlank()) return@withContext null
+            requireConfigured()
+            runCatching {
+                val payload = """{"refresh_token":${syncJson.encodeToString(refreshToken)}}"""
+                val raw = exec(
+                    Request.Builder()
+                        .url("$cleanUrl/auth/v1/token?grant_type=refresh_token")
+                        .header("apikey", anonKey)
+                        .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                        .build()
+                )
+                val root = syncJson.parseToJsonElement(raw).jsonObject
+                val newAccess = root["access_token"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+                val newRefresh = root["refresh_token"]?.jsonPrimitive?.contentOrNull ?: refreshToken
+                newAccess to newRefresh
+            }.getOrNull()
+        }
+
     override suspend fun fetchRecoveryBundle(email: String): RecoveryBundleResponse {
-        throw SyncException("For Supabase accounts, reset your password through Supabase Auth or switch to the built-in sync server.")
+        throw SyncException("For Supabase accounts, reset your login through Supabase Auth or switch to the built-in sync server.")
     }
 
     override suspend fun recoverAccount(request: RecoverVaultRequest): AuthSessionResponse {
@@ -318,6 +364,10 @@ class SupabaseSyncBackend(
         withContext(Dispatchers.IO) {
             requireConfigured()
             val now = System.currentTimeMillis()
+            val encodedUid = URLEncoder.encode(userId, StandardCharsets.UTF_8.name())
+            val uploadedNoteIds = batch.notes.map { it.id }.toSet()
+            val uploadedFolderIds = batch.folders.map { it.id }.toSet()
+
             if (batch.notes.isNotEmpty()) {
                 val rows = batch.notes.joinToString(",", "[", "]") { n ->
                     """{"id":${syncJson.encodeToString(n.id)},"user_id":${syncJson.encodeToString(userId)},"ciphertext":${syncJson.encodeToString(n.ciphertext)},"iv":${syncJson.encodeToString(n.iv)},"sync_version":${n.syncVersion},"is_deleted":${n.isDeleted},"updated_at":${n.updatedAt},"server_updated_at":$now}"""
@@ -349,7 +399,7 @@ class SupabaseSyncBackend(
 
             val notesRaw = exec(
                 Request.Builder()
-                    .url("$cleanUrl/rest/v1/encrypted_notes?user_id=eq.$userId&server_updated_at=gt.${batch.since}&order=server_updated_at.asc")
+                    .url("$cleanUrl/rest/v1/encrypted_notes?user_id=eq.$encodedUid&server_updated_at=gt.${batch.since}&order=server_updated_at.asc&limit=500")
                     .header("apikey", anonKey)
                     .header("Authorization", "Bearer $token")
                     .get()
@@ -357,17 +407,26 @@ class SupabaseSyncBackend(
             )
             val foldersRaw = exec(
                 Request.Builder()
-                    .url("$cleanUrl/rest/v1/encrypted_folders?user_id=eq.$userId&server_updated_at=gt.${batch.since}&order=server_updated_at.asc")
+                    .url("$cleanUrl/rest/v1/encrypted_folders?user_id=eq.$encodedUid&server_updated_at=gt.${batch.since}&order=server_updated_at.asc&limit=500")
                     .header("apikey", anonKey)
                     .header("Authorization", "Bearer $token")
                     .get()
                     .build()
             )
 
+            // Filter out unmodified echoes of records we just pushed in this batch
+            val fetchedNotes = parsePostgrestRows(notesRaw).filterNot {
+                it.id in uploadedNoteIds && it.serverUpdatedAt == now
+            }
+            val fetchedFolders = parsePostgrestRows(foldersRaw).filterNot {
+                it.id in uploadedFolderIds && it.serverUpdatedAt == now
+            }
+
             SyncBatchResponse(
                 serverTime = now,
-                notes = parsePostgrestRows(notesRaw),
-                folders = parsePostgrestRows(foldersRaw)
+                notes = fetchedNotes,
+                folders = fetchedFolders,
+                hasMore = false
             )
         }
 
@@ -404,7 +463,7 @@ class SupabaseSyncBackend(
             }
         } catch (e: SyncException) {
             throw e
-        } catch (e: IOException) {
+        } catch (_: IOException) {
             throw SyncException("Could not reach Supabase at $cleanUrl. Check your internet connection.")
         }
     }

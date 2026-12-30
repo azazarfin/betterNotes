@@ -1,12 +1,13 @@
 package com.betternotes.app
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.Spanned
+import android.view.WindowManager
 import android.widget.Toast
-import androidx.core.text.HtmlCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,7 +27,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.core.text.HtmlCompat
+import androidx.core.text.toHtml
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.betternotes.app.data.repository.VaultLockState
 import com.betternotes.app.domain.model.NoteSourceType
 import com.betternotes.app.ui.MainViewModel
@@ -39,6 +42,7 @@ import com.betternotes.app.ui.screens.SettingsScreen
 import com.betternotes.app.ui.screens.VaultLockScreen
 import com.betternotes.app.ui.theme.BetterNotesTheme
 import com.betternotes.app.ui.theme.EditorialTheme
+import javax.crypto.Cipher
 
 private sealed class AppRoute {
     data object Home : AppRoute()
@@ -54,20 +58,25 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Prevent Android Recents screenshots & unauthorized screen capture of notes and recovery keys
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
         enableEdgeToEdge()
         handleIntent(intent)
 
         setContent {
-            val settings by viewModel.settings.collectAsState()
-            val lockState by viewModel.lockState.collectAsState()
-            val syncStatus by viewModel.syncStatus.collectAsState()
-            val notes by viewModel.notes.collectAsState()
-            val folders by viewModel.folders.collectAsState()
-            val authLoading by viewModel.authLoading.collectAsState()
-            val authError by viewModel.authError.collectAsState()
-            val signUpSuccess by viewModel.signUpSuccess.collectAsState()
-            val pendingOpenNoteId by viewModel.pendingOpenNoteId.collectAsState()
-            val toastMessage by viewModel.toastMessage.collectAsState()
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val lockState by viewModel.lockState.collectAsStateWithLifecycle()
+            val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+            val notes by viewModel.notes.collectAsStateWithLifecycle()
+            val folders by viewModel.folders.collectAsStateWithLifecycle()
+            val authLoading by viewModel.authLoading.collectAsStateWithLifecycle()
+            val authError by viewModel.authError.collectAsStateWithLifecycle()
+            val signUpSuccess by viewModel.signUpSuccess.collectAsStateWithLifecycle()
+            val pendingOpenNoteId by viewModel.pendingOpenNoteId.collectAsStateWithLifecycle()
+            val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
             LaunchedEffect(toastMessage) {
                 toastMessage?.let { msg ->
@@ -88,10 +97,53 @@ class MainActivity : FragmentActivity() {
                     authError = authError,
                     signUpSuccess = signUpSuccess,
                     pendingOpenNoteId = pendingOpenNoteId,
-                    onPromptBiometric = { onSuccess -> showBiometricPrompt(onSuccess) }
+                    onPromptBiometricEncrypt = { onSuccess ->
+                        val cipher = viewModel.createBiometricEncryptCipher()
+                        if (cipher == null) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Set up strong fingerprint/biometric lock in Android Settings first.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            showBiometricCryptoPrompt(
+                                title = "Enable fingerprint unlock",
+                                subtitle = "Bind your encrypted vault key to this device's hardware biometrics",
+                                cipher = cipher,
+                                onAuthenticated = onSuccess
+                            )
+                        }
+                    },
+                    onPromptBiometricDecrypt = { onSuccess ->
+                        val cipher = viewModel.createBiometricDecryptCipher()
+                        if (cipher == null) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Enter your password once to re-enable fingerprint unlock.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            showBiometricCryptoPrompt(
+                                title = "Unlock BetterNotes",
+                                subtitle = "Verify your fingerprint to decrypt your vault key",
+                                cipher = cipher,
+                                onAuthenticated = onSuccess
+                            )
+                        }
+                    }
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.onAppForegrounded()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.onAppBackgrounded()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -108,7 +160,7 @@ class MainActivity : FragmentActivity() {
                 var sharedHtml = intent.getStringExtra(Intent.EXTRA_HTML_TEXT)
                 if (sharedHtml.isNullOrBlank() && sharedCharSeq is Spanned) {
                     sharedHtml = runCatching {
-                        HtmlCompat.toHtml(sharedCharSeq, HtmlCompat.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
+                        sharedCharSeq.toHtml(HtmlCompat.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
                     }.getOrNull()
                 }
                 val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -118,28 +170,43 @@ class MainActivity : FragmentActivity() {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
                 if (streamUri != null) {
-                    viewModel.handleIncomingFileUri(streamUri)
+                    handleSafeExternalUri(streamUri)
                 } else if (!sharedText.isNullOrBlank() || !sharedHtml.isNullOrBlank()) {
                     viewModel.handleIncomingSharedText(sharedText.orEmpty(), sharedHtml)
                 }
             }
             Intent.ACTION_VIEW -> {
                 intent.data?.let { uri ->
-                    viewModel.handleIncomingFileUri(uri)
+                    handleSafeExternalUri(uri)
                 }
             }
         }
     }
 
-    private fun showBiometricPrompt(onAuthenticated: () -> Unit) {
+    private fun handleSafeExternalUri(uri: Uri) {
+        if (!uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)) {
+            Toast.makeText(
+                this,
+                "Blocked unsafe file link. Open files through Android's document picker.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        viewModel.handleIncomingFileUri(uri)
+    }
+
+    private fun showBiometricCryptoPrompt(
+        title: String,
+        subtitle: String,
+        cipher: Cipher,
+        onAuthenticated: (Cipher) -> Unit
+    ) {
         val manager = BiometricManager.from(this)
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.BIOMETRIC_WEAK or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG
         if (manager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
             Toast.makeText(
                 this,
-                "Set up fingerprint or screen lock in Android Settings first.",
+                "Set up strong fingerprint/biometric lock in Android Settings first.",
                 Toast.LENGTH_LONG
             ).show()
             return
@@ -150,16 +217,18 @@ class MainActivity : FragmentActivity() {
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onAuthenticated()
+                    val unlockedCipher = result.cryptoObject?.cipher ?: return
+                    onAuthenticated(unlockedCipher)
                 }
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock BetterNotes")
-            .setSubtitle("Confirm your identity to open your encrypted notes")
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setNegativeButtonText("Use password")
             .setAllowedAuthenticators(authenticators)
             .build()
-        prompt.authenticate(info)
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
     }
 }
 
@@ -175,7 +244,8 @@ private fun BetterNotesRoot(
     authError: String?,
     signUpSuccess: com.betternotes.app.data.repository.SignUpSuccess?,
     pendingOpenNoteId: String?,
-    onPromptBiometric: (() -> Unit) -> Unit
+    onPromptBiometricEncrypt: ((Cipher) -> Unit) -> Unit,
+    onPromptBiometricDecrypt: ((Cipher) -> Unit) -> Unit
 ) {
     val colors = EditorialTheme.colors
     var route by remember { mutableStateOf<AppRoute>(AppRoute.Home) }
@@ -259,7 +329,9 @@ private fun BetterNotesRoot(
                     viewModel.recoverAccount(lockState.email, recoveryKey, newPassword)
                 },
                 onRequestBiometricUnlock = {
-                    onPromptBiometric { viewModel.onBiometricAuthenticated() }
+                    onPromptBiometricDecrypt { cipher ->
+                        viewModel.onBiometricAuthenticated(cipher)
+                    }
                 },
                 onSignOut = viewModel::signOut
             )
@@ -303,7 +375,6 @@ private fun BetterNotesRoot(
                 is AppRoute.Editor -> {
                     val activeNote = notes.firstOrNull { it.id == current.noteId }
                     if (activeNote == null) {
-                        // Still writing newly created note to encrypted Room DB
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -325,13 +396,16 @@ private fun BetterNotesRoot(
                             onDownloadWebImage = viewModel::downloadWebImage,
                             onDownloadMissingWebImages = viewModel::downloadMissingWebImages,
                             onDismissCueHint = viewModel::dismissCueHint,
-                            onSaveNote = viewModel::saveNote,
+                            onSaveNote = { updated -> viewModel.saveNote(updated, syncImmediately = false) },
                             onAttachImage = viewModel::attachImage,
                             onMoveToTrash = { note ->
                                 viewModel.moveToTrash(note)
                                 route = AppRoute.Home
                             },
-                            onBack = { route = AppRoute.Home }
+                            onBack = {
+                                viewModel.syncNow()
+                                route = AppRoute.Home
+                            }
                         )
                     }
                 }
@@ -343,7 +417,7 @@ private fun BetterNotesRoot(
                     } else {
                         PdfReaderScreen(
                             note = activeNote,
-                            onSaveNote = viewModel::saveNote,
+                            onSaveNote = { updated -> viewModel.saveNote(updated, syncImmediately = true) },
                             onExtractToEditableNote = { path, title ->
                                 viewModel.extractPdfToEditableNote(path, title)
                             },
@@ -366,9 +440,11 @@ private fun BetterNotesRoot(
                         onSetWebImagePastePreference = viewModel::setWebImagePastePreference,
                         onToggleBiometrics = { enable ->
                             if (enable) {
-                                onPromptBiometric { viewModel.setBiometricUnlock(true) }
+                                onPromptBiometricEncrypt { cipher ->
+                                    viewModel.setBiometricUnlock(true, cipher)
+                                }
                             } else {
-                                viewModel.setBiometricUnlock(false)
+                                viewModel.setBiometricUnlock(false, null)
                             }
                         },
                         onSyncNow = viewModel::syncNow,

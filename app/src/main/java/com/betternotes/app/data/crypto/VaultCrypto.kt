@@ -2,6 +2,7 @@ package com.betternotes.app.data.crypto
 
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.util.Arrays
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -51,6 +52,9 @@ data class NewVaultBundle(
 object VaultCrypto {
     const val DEFAULT_KDF_ITERATIONS = 310_000
     const val RECOVERY_KDF_ITERATIONS = 150_000
+    const val MIN_KDF_ITERATIONS = 100_000
+    const val MAX_KDF_ITERATIONS = 2_000_000
+    const val MIN_NEW_PASSWORD_LENGTH = 10
     private const val AES_KEY_BYTES = 32
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
@@ -59,6 +63,13 @@ object VaultCrypto {
     // 32-character unambiguous alphabet (no 0, 1, I, O)
     private const val RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private val secureRandom = SecureRandom()
+
+    fun validateServerKdfIterations(iterations: Int): Int {
+        require(iterations in MIN_KDF_ITERATIONS..MAX_KDF_ITERATIONS) {
+            "Server returned unsafe encryption parameters (KDF iterations: $iterations)."
+        }
+        return iterations
+    }
 
     fun generateSaltBase64(): String {
         val salt = ByteArray(SALT_BYTES)
@@ -76,8 +87,12 @@ object VaultCrypto {
         val chars = CharArray(32) {
             RECOVERY_ALPHABET[secureRandom.nextInt(RECOVERY_ALPHABET.length)]
         }
-        return (0 until 32 step 4).joinToString("-") { idx ->
-            String(chars, idx, 4)
+        return try {
+            (0 until 32 step 4).joinToString("-") { idx ->
+                String(chars, idx, 4)
+            }
+        } finally {
+            Arrays.fill(chars, '\u0000')
         }
     }
 
@@ -93,14 +108,24 @@ object VaultCrypto {
         saltBase64: String,
         iterations: Int = DEFAULT_KDF_ITERATIONS
     ): DerivedPasswordKeys {
+        require(iterations in 1..MAX_KDF_ITERATIONS) { "Invalid KDF iteration count." }
         val salt = Base64.getDecoder().decode(saltBase64)
         val master = pbkdf2(password, salt, iterations)
-        val authKey = hmacSha256(master, "betternotes-auth-v1")
-        val wrapKey = hmacSha256(master, "betternotes-wrap-v1")
-        return DerivedPasswordKeys(
-            authKeyBase64 = Base64.getEncoder().encodeToString(authKey),
-            wrapKey = wrapKey
-        )
+        return try {
+            val authKey = hmacSha256(master, "betternotes-auth-v1")
+            val wrapKey = hmacSha256(master, "betternotes-wrap-v1")
+            val authKeyB64 = try {
+                Base64.getEncoder().encodeToString(authKey)
+            } finally {
+                Arrays.fill(authKey, 0.toByte())
+            }
+            DerivedPasswordKeys(
+                authKeyBase64 = authKeyB64,
+                wrapKey = wrapKey
+            )
+        } finally {
+            Arrays.fill(master, 0.toByte())
+        }
     }
 
     fun deriveRecoveryKeys(
@@ -110,12 +135,21 @@ object VaultCrypto {
         val normalized = normalizeRecoveryKey(recoveryKey)
         val salt = Base64.getDecoder().decode(saltBase64)
         val master = pbkdf2(normalized, salt, RECOVERY_KDF_ITERATIONS)
-        val verifier = hmacSha256(master, "betternotes-recovery-auth-v1")
-        val wrapKey = hmacSha256(master, "betternotes-recovery-wrap-v1")
-        return DerivedRecoveryKeys(
-            recoveryVerifierBase64 = Base64.getEncoder().encodeToString(verifier),
-            recoveryWrapKey = wrapKey
-        )
+        return try {
+            val verifier = hmacSha256(master, "betternotes-recovery-auth-v1")
+            val wrapKey = hmacSha256(master, "betternotes-recovery-wrap-v1")
+            val verifierB64 = try {
+                Base64.getEncoder().encodeToString(verifier)
+            } finally {
+                Arrays.fill(verifier, 0.toByte())
+            }
+            DerivedRecoveryKeys(
+                recoveryVerifierBase64 = verifierB64,
+                recoveryWrapKey = wrapKey
+            )
+        } finally {
+            Arrays.fill(master, 0.toByte())
+        }
     }
 
     fun createNewVaultBundle(
@@ -128,22 +162,26 @@ object VaultCrypto {
 
         val passwordKeys = derivePasswordKeys(password, saltBase64, iterations)
         val recoveryKeys = deriveRecoveryKeys(recoveryKey, saltBase64)
+        return try {
+            val wrappedByPassword = encryptBytes(vaultKey, passwordKeys.wrapKey, "vault-key-password")
+            val wrappedByRecovery = encryptBytes(vaultKey, recoveryKeys.recoveryWrapKey, "vault-key-recovery")
 
-        val wrappedByPassword = encryptBytes(vaultKey, passwordKeys.wrapKey, "vault-key-password")
-        val wrappedByRecovery = encryptBytes(vaultKey, recoveryKeys.recoveryWrapKey, "vault-key-recovery")
-
-        return NewVaultBundle(
-            vaultKey = vaultKey,
-            kdfSaltBase64 = saltBase64,
-            kdfIterations = iterations,
-            authKeyBase64 = passwordKeys.authKeyBase64,
-            encryptedVaultKeyBase64 = wrappedByPassword.ciphertextBase64,
-            vaultKeyIvBase64 = wrappedByPassword.ivBase64,
-            recoveryKeyFormatted = recoveryKey,
-            recoveryEncryptedVaultKeyBase64 = wrappedByRecovery.ciphertextBase64,
-            recoveryKeyIvBase64 = wrappedByRecovery.ivBase64,
-            recoveryVerifierBase64 = recoveryKeys.recoveryVerifierBase64
-        )
+            NewVaultBundle(
+                vaultKey = vaultKey,
+                kdfSaltBase64 = saltBase64,
+                kdfIterations = iterations,
+                authKeyBase64 = passwordKeys.authKeyBase64,
+                encryptedVaultKeyBase64 = wrappedByPassword.ciphertextBase64,
+                vaultKeyIvBase64 = wrappedByPassword.ivBase64,
+                recoveryKeyFormatted = recoveryKey,
+                recoveryEncryptedVaultKeyBase64 = wrappedByRecovery.ciphertextBase64,
+                recoveryKeyIvBase64 = wrappedByRecovery.ivBase64,
+                recoveryVerifierBase64 = recoveryKeys.recoveryVerifierBase64
+            )
+        } finally {
+            Arrays.fill(passwordKeys.wrapKey, 0.toByte())
+            Arrays.fill(recoveryKeys.recoveryWrapKey, 0.toByte())
+        }
     }
 
     fun unwrapVaultKeyWithPassword(
@@ -154,12 +192,16 @@ object VaultCrypto {
         vaultKeyIvBase64: String
     ): ByteArray {
         val keys = derivePasswordKeys(password, saltBase64, iterations)
-        return decryptBytes(
-            ciphertextBase64 = encryptedVaultKeyBase64,
-            ivBase64 = vaultKeyIvBase64,
-            key = keys.wrapKey,
-            aad = "vault-key-password"
-        )
+        return try {
+            decryptBytes(
+                ciphertextBase64 = encryptedVaultKeyBase64,
+                ivBase64 = vaultKeyIvBase64,
+                key = keys.wrapKey,
+                aad = "vault-key-password"
+            )
+        } finally {
+            Arrays.fill(keys.wrapKey, 0.toByte())
+        }
     }
 
     fun unwrapVaultKeyWithRecoveryKey(
@@ -169,24 +211,17 @@ object VaultCrypto {
         recoveryKeyIvBase64: String
     ): Pair<ByteArray, String> {
         val keys = deriveRecoveryKeys(recoveryKey, saltBase64)
-        val mvk = decryptBytes(
-            ciphertextBase64 = recoveryEncryptedVaultKeyBase64,
-            ivBase64 = recoveryKeyIvBase64,
-            key = keys.recoveryWrapKey,
-            aad = "vault-key-recovery"
-        )
-        return mvk to keys.recoveryVerifierBase64
-    }
-
-    fun rewrapVaultKeyForNewPassword(
-        vaultKey: ByteArray,
-        newPassword: String,
-        iterations: Int = DEFAULT_KDF_ITERATIONS
-    ): Triple<String, DerivedPasswordKeys, EncryptedBlob> {
-        val newSalt = generateSaltBase64()
-        val passwordKeys = derivePasswordKeys(newPassword, newSalt, iterations)
-        val wrapped = encryptBytes(vaultKey, passwordKeys.wrapKey, "vault-key-password")
-        return Triple(newSalt, passwordKeys, wrapped)
+        return try {
+            val mvk = decryptBytes(
+                ciphertextBase64 = recoveryEncryptedVaultKeyBase64,
+                ivBase64 = recoveryKeyIvBase64,
+                key = keys.recoveryWrapKey,
+                aad = "vault-key-recovery"
+            )
+            mvk to keys.recoveryVerifierBase64
+        } finally {
+            Arrays.fill(keys.recoveryWrapKey, 0.toByte())
+        }
     }
 
     fun encryptString(plaintext: String, key: ByteArray, aad: String = ""): EncryptedBlob =
@@ -229,9 +264,15 @@ object VaultCrypto {
     }
 
     private fun pbkdf2(secret: String, salt: ByteArray, iterations: Int): ByteArray {
-        val spec = PBEKeySpec(secret.toCharArray(), salt, iterations, AES_KEY_BYTES * 8)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        return factory.generateSecret(spec).encoded
+        val chars = secret.toCharArray()
+        val spec = PBEKeySpec(chars, salt, iterations, AES_KEY_BYTES * 8)
+        return try {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            Arrays.fill(chars, '\u0000')
+        }
     }
 
     private fun hmacSha256(key: ByteArray, message: String): ByteArray {

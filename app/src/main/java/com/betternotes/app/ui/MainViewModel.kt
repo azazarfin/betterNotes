@@ -1,6 +1,7 @@
 package com.betternotes.app.ui
 
 import android.app.Application
+import android.content.ContentResolver
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -23,6 +24,8 @@ import com.betternotes.app.domain.model.SyncBackendType
 import com.betternotes.app.domain.model.ThemePreference
 import com.betternotes.app.domain.model.WebImagePastePreference
 import com.betternotes.app.domain.parser.AiSmartPasteParser
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,31 +33,32 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import javax.crypto.Cipher
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as BetterNotesApp
     private val repo = app.vaultRepository
     private val settingsStore = app.settingsStore
-    private val importer = app.documentImporter
-    private val webImageDownloader = app.webImageDownloader
+    private val importer get() = app.documentImporter
+    private val webImageDownloader get() = app.webImageDownloader
 
     val lockState: StateFlow<VaultLockState> = repo.lockState
     val syncStatus: StateFlow<SyncStatus> = repo.syncStatus
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5_000),
         initialValue = AppSettings()
     )
 
     val notes: StateFlow<List<Note>> = repo.observeAllNotes().stateIn(
         scope = viewModelScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList()
     )
 
     val folders: StateFlow<List<Folder>> = repo.observeFolders().stateIn(
         scope = viewModelScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList()
     )
 
@@ -76,11 +80,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingSharedText: String? = null
     private var pendingSharedHtml: String? = null
     private var pendingSharedUri: Uri? = null
+    private var debouncedSyncJob: Job? = null
 
     init {
         viewModelScope.launch {
             repo.initializeSession()
             processQueuedExternalIntentsIfUnlocked()
+        }
+    }
+
+    fun onAppBackgrounded() {
+        repo.onAppBackgrounded()
+        // Flush any pending debounced cloud sync promptly before the app goes idle
+        if (debouncedSyncJob?.isActive == true) {
+            debouncedSyncJob?.cancel()
+            scheduleCloudSync(immediate = true)
+        }
+    }
+
+    fun onAppForegrounded() {
+        viewModelScope.launch {
+            repo.onAppForegrounded()
         }
     }
 
@@ -100,9 +120,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun continueWithoutAccount() {
         viewModelScope.launch {
-            repo.continueWithoutAccount()
-            seedStarterWelcomeNoteIfEmpty()
-            processQueuedExternalIntentsIfUnlocked()
+            runCatching {
+                repo.continueWithoutAccount()
+                seedStarterWelcomeNoteIfEmpty()
+                processQueuedExternalIntentsIfUnlocked()
+            }.onFailure { e ->
+                _authError.value = e.message ?: "Could not initialize local encrypted vault."
+            }
         }
     }
 
@@ -154,9 +178,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun onBiometricAuthenticated() {
+    fun createBiometricEncryptCipher(): Cipher? = repo.createBiometricEncryptCipher()
+
+    fun createBiometricDecryptCipher(): Cipher? = repo.createBiometricDecryptCipher()
+
+    fun onBiometricAuthenticated(authenticatedCipher: Cipher) {
         viewModelScope.launch {
-            val ok = repo.unlockAfterBiometricSuccess()
+            val ok = repo.unlockAfterBiometricSuccess(authenticatedCipher)
             if (ok) {
                 processQueuedExternalIntentsIfUnlocked()
             } else {
@@ -180,15 +208,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun lockVault() {
+        debouncedSyncJob?.cancel()
         viewModelScope.launch { repo.lockVault() }
     }
 
     fun signOut() {
+        debouncedSyncJob?.cancel()
         viewModelScope.launch { repo.signOut() }
     }
 
-    fun setBiometricUnlock(enabled: Boolean) {
-        viewModelScope.launch { repo.setBiometricUnlock(enabled) }
+    fun setBiometricUnlock(enabled: Boolean, authenticatedCipher: Cipher? = null) {
+        viewModelScope.launch { repo.setBiometricUnlock(enabled, authenticatedCipher) }
     }
 
     fun setThemePreference(pref: ThemePreference) {
@@ -243,6 +273,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncNow() {
+        debouncedSyncJob?.cancel()
         viewModelScope.launch { repo.syncNow() }
     }
 
@@ -250,7 +281,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newNote = Note()
         viewModelScope.launch {
             repo.saveNote(newNote)
-            syncIfCloud()
+            scheduleCloudSync(immediate = false)
         }
         return newNote.id
     }
@@ -282,11 +313,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val saved = repo.saveNote(note)
             _pendingOpenNoteId.value = saved.id
             _toastMessage.value = parsed.summaryLabel
-            syncIfCloud()
+            scheduleCloudSync(immediate = true)
         }
     }
 
     fun importDocument(uri: Uri) {
+        if (!uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)) {
+            _toastMessage.value = "Blocked unsafe file link. Open files via Android's document picker."
+            return
+        }
         viewModelScope.launch {
             val pref = settingsStore.current().webImagePastePreference
             runCatching { importer.importFromUri(uri, pref) }
@@ -294,7 +329,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val saved = repo.saveNote(imported)
                     _pendingOpenNoteId.value = saved.id
                     _toastMessage.value = "Opened ${imported.sourceFileName ?: imported.title}"
-                    syncIfCloud()
+                    scheduleCloudSync(immediate = true)
                 }
                 .onFailure { e ->
                     _toastMessage.value = e.message ?: "Could not open that file."
@@ -309,7 +344,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val saved = repo.saveNote(extracted)
                     _pendingOpenNoteId.value = saved.id
                     _toastMessage.value = "Extracted PDF into an editable note"
-                    syncIfCloud()
+                    scheduleCloudSync(immediate = true)
                 }
                 .onFailure { e ->
                     _toastMessage.value = e.message ?: "Could not extract text from PDF."
@@ -319,36 +354,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun attachImage(uri: Uri): String = importer.copyImageToAppStorage(uri)
 
-    fun saveNote(note: Note) {
+    fun saveNote(note: Note, syncImmediately: Boolean = false) {
         viewModelScope.launch {
             repo.saveNote(note)
-            syncIfCloud()
+            scheduleCloudSync(immediate = syncImmediately)
         }
     }
 
     fun togglePin(note: Note) {
-        saveNote(note.copy(isPinned = !note.isPinned))
+        saveNote(note.copy(isPinned = !note.isPinned), syncImmediately = true)
     }
 
     fun moveToTrash(note: Note) {
-        saveNote(note.copy(isTrashed = true, isPinned = false, trashedAt = System.currentTimeMillis()))
+        saveNote(note.copy(isTrashed = true, isPinned = false, trashedAt = System.currentTimeMillis()), syncImmediately = true)
     }
 
     fun restoreFromTrash(note: Note) {
-        saveNote(note.copy(isTrashed = false, trashedAt = null))
+        saveNote(note.copy(isTrashed = false, trashedAt = null), syncImmediately = true)
     }
 
     fun deletePermanently(note: Note) {
         viewModelScope.launch {
             repo.deleteNotePermanently(note)
-            syncIfCloud()
+            scheduleCloudSync(immediate = true)
         }
     }
 
     fun createFolder(name: String, color: NoteColorLabel) {
         viewModelScope.launch {
             repo.saveFolder(Folder(name = name, colorLabel = color))
-            syncIfCloud()
+            scheduleCloudSync(immediate = true)
         }
     }
 
@@ -362,6 +397,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun handleIncomingFileUri(uri: Uri) {
+        if (!uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)) {
+            _toastMessage.value = "Blocked unsafe file link. Open files via Android's document picker."
+            return
+        }
         if (lockState.value is VaultLockState.Unlocked) {
             importDocument(uri)
         } else {
@@ -384,10 +423,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun syncIfCloud() {
+    /**
+     * Coalesces rapid autosave writes into a single cloud sync after [CLOUD_SYNC_DEBOUNCE_MS]
+     * so typing doesn't hammer cellular radios or spawn overlapping sync requests.
+     */
+    private fun scheduleCloudSync(immediate: Boolean) {
         val state = lockState.value as? VaultLockState.Unlocked ?: return
-        if (!state.isDeviceOnly) {
-            viewModelScope.launch { repo.syncNow() }
+        if (state.isDeviceOnly) return
+        debouncedSyncJob?.cancel()
+        debouncedSyncJob = viewModelScope.launch {
+            if (!immediate) {
+                delay(CLOUD_SYNC_DEBOUNCE_MS)
+            }
+            repo.syncNow()
         }
     }
 
@@ -433,5 +481,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         )
         repo.saveNote(welcomeNote)
+    }
+
+    companion object {
+        private const val CLOUD_SYNC_DEBOUNCE_MS = 3_000L
     }
 }

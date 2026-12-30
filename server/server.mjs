@@ -2,12 +2,23 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
-const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
+const ALLOWED_ORIGIN = (process.env.ALLOWED_ORIGIN || '').trim();
+const TRUST_PROXY = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1';
+
+const MIN_KDF_ITERATIONS = 100_000;
+const MAX_KDF_ITERATIONS = 2_000_000;
+const SYNC_PAGE_LIMIT = 500;
+const DUMMY_SALT_HEX = '0123456789abcdef0123456789abcdef';
+const DUMMY_HASH_HEX = '0'.repeat(64);
+
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const DB_PATH = path.join(DATA_DIR, 'betternotes_vault.sqlite');
 
@@ -80,15 +91,15 @@ const cleanupTimer = setInterval(() => {
 }, 6 * 60 * 60 * 1000);
 cleanupTimer.unref();
 
-// Lightweight sliding-window per-IP rate limiter for public internet protection
+// Lightweight sliding-window rate limiter keyed by IP and/or normalized email
 const rateBuckets = new Map();
-function checkRateLimit(ip, bucketKey, maxRequests, windowMs) {
-  const key = `${bucketKey}:${ip}`;
+function checkRateLimit(identity, bucketKey, maxRequests, windowMs) {
+  const key = `${bucketKey}:${identity}`;
   const now = Date.now();
   const entry = rateBuckets.get(key);
   if (!entry || now - entry.windowStart >= windowMs) {
     rateBuckets.set(key, { count: 1, windowStart: now });
-    if (rateBuckets.size > 5000) {
+    if (rateBuckets.size > 10000) {
       for (const [k, v] of rateBuckets) {
         if (now - v.windowStart >= windowMs) rateBuckets.delete(k);
       }
@@ -99,26 +110,36 @@ function checkRateLimit(ip, bucketKey, maxRequests, windowMs) {
   return entry.count <= maxRequests;
 }
 
+/**
+ * Only trusts proxy headers when explicitly opted in via TRUST_PROXY=true.
+ * Uses X-Real-IP or the rightmost X-Forwarded-For entry appended by the reverse proxy
+ * so clients cannot bypass rate limiting by prepending forged X-Forwarded-For headers.
+ */
 function getClientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
-  }
-  const realIp = req.headers['x-real-ip'];
-  if (typeof realIp === 'string' && realIp.trim()) {
-    return realIp.trim();
+  if (TRUST_PROXY) {
+    const realIp = req.headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) {
+      return realIp.trim();
+    }
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 0) {
+        return parts[parts.length - 1];
+      }
+    }
   }
   return req.socket.remoteAddress || 'unknown';
 }
 
-function hashSecret(secret, saltHex) {
+async function hashSecret(secret, saltHex) {
   const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
-  const derived = crypto.scryptSync(secret, salt, 32, { N: 16384, r: 8, p: 1 });
-  return { hash: derived.toString('hex'), salt: salt.toString('hex') };
+  const derived = await scryptAsync(secret, salt, 32, { N: 16384, r: 8, p: 1 });
+  return { hash: Buffer.from(derived).toString('hex'), salt: salt.toString('hex') };
 }
 
-function verifySecret(secret, expectedHashHex, saltHex) {
-  const { hash } = hashSecret(secret, saltHex);
+async function verifySecret(secret, expectedHashHex, saltHex) {
+  const { hash } = await hashSecret(secret, saltHex);
   const a = Buffer.from(hash, 'hex');
   const b = Buffer.from(expectedHashHex, 'hex');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -126,6 +147,15 @@ function verifySecret(secret, expectedHashHex, saltHex) {
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function validateKdfIterations(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= MIN_KDF_ITERATIONS && n <= MAX_KDF_ITERATIONS ? n : null;
+}
+
+function validateShortField(val, maxLen = 512) {
+  return typeof val === 'string' && val.length > 0 && val.length <= maxLen;
 }
 
 function issueSession(userId) {
@@ -142,27 +172,33 @@ function authenticate(req) {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
-  if (!token) return null;
+  if (!token || token.length > 256) return null;
+  const tokenHash = hashToken(token);
   const row = db
     .prepare('SELECT user_id, expires_at FROM sessions WHERE token_hash = ?')
-    .get(hashToken(token));
+    .get(tokenHash);
   if (!row || row.expires_at < Date.now()) return null;
-  return { userId: row.user_id, tokenHash: hashToken(token) };
+  return { userId: row.user_id, tokenHash };
 }
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
-    'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  });
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  };
+  if (ALLOWED_ORIGIN) {
+    headers['Access-Control-Allow-Origin'] = ALLOWED_ORIGIN;
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+    headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Vary'] = 'Origin';
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -170,9 +206,12 @@ function readJson(req, maxBytes = 15 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
+        settled = true;
         reject(new Error('PAYLOAD_TOO_LARGE'));
         req.destroy();
         return;
@@ -180,6 +219,8 @@ function readJson(req, maxBytes = 15 * 1024 * 1024) {
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         resolve(raw ? JSON.parse(raw) : {});
@@ -187,7 +228,11 @@ function readJson(req, maxBytes = 15 * 1024 * 1024) {
         reject(new Error('INVALID_JSON'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -197,7 +242,7 @@ function normalizeEmail(email) {
 
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
-    sendJson(res, 200, { ok: true });
+    sendJson(res, 204, {});
     return;
   }
 
@@ -230,9 +275,15 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Please enter a valid email address.' });
         return;
       }
-      const required = [
+      const kdfIterations = validateKdfIterations(body.kdfIterations);
+      if (kdfIterations === null) {
+        sendJson(res, 400, {
+          error: `kdfIterations must be an integer between ${MIN_KDF_ITERATIONS} and ${MAX_KDF_ITERATIONS}.`,
+        });
+        return;
+      }
+      const requiredStrings = [
         'kdfSalt',
-        'kdfIterations',
         'authKey',
         'encryptedVaultKey',
         'vaultKeyIv',
@@ -240,9 +291,9 @@ const server = http.createServer(async (req, res) => {
         'recoveryKeyIv',
         'recoveryVerifier',
       ];
-      for (const field of required) {
-        if (!body[field]) {
-          sendJson(res, 400, { error: `Missing required encryption field: ${field}` });
+      for (const field of requiredStrings) {
+        if (!validateShortField(body[field], 1024)) {
+          sendJson(res, 400, { error: `Invalid or missing required encryption field: ${field}` });
           return;
         }
       }
@@ -254,8 +305,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       const userId = crypto.randomUUID();
-      const auth = hashSecret(String(body.authKey));
-      const recovery = hashSecret(String(body.recoveryVerifier));
+      const auth = await hashSecret(String(body.authKey));
+      const recovery = await hashSecret(String(body.recoveryVerifier));
       const now = Date.now();
 
       db.prepare(
@@ -269,7 +320,7 @@ const server = http.createServer(async (req, res) => {
         userId,
         email,
         String(body.kdfSalt),
-        Number(body.kdfIterations),
+        kdfIterations,
         auth.hash,
         auth.salt,
         String(body.encryptedVaultKey),
@@ -289,6 +340,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/auth/salt') {
       const body = await readJson(req, 16 * 1024);
       const email = normalizeEmail(body.email);
+      if (!checkRateLimit(email, 'salt-email', 20, 15 * 60 * 1000)) {
+        sendJson(res, 429, { error: 'Too many requests. Please wait a few minutes and try again.' });
+        return;
+      }
       const user = db
         .prepare('SELECT kdf_salt, kdf_iterations FROM users WHERE email = ?')
         .get(email);
@@ -306,8 +361,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/auth/login') {
       const body = await readJson(req, 32 * 1024);
       const email = normalizeEmail(body.email);
+      if (!checkRateLimit(email, 'login-email', 15, 15 * 60 * 1000)) {
+        sendJson(res, 429, { error: 'Too many login attempts for this account. Try again later.' });
+        return;
+      }
       const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-      if (!user || !verifySecret(String(body.authKey || ''), user.auth_hash, user.auth_salt)) {
+      const suppliedKey = String(body.authKey || '');
+      const valid = user
+        ? await verifySecret(suppliedKey, user.auth_hash, user.auth_salt)
+        : (await verifySecret(suppliedKey, DUMMY_HASH_HEX, DUMMY_SALT_HEX), false);
+
+      if (!user || !valid) {
         sendJson(res, 401, { error: 'Incorrect email or password.' });
         return;
       }
@@ -329,6 +393,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/auth/recovery-bundle') {
       const body = await readJson(req, 16 * 1024);
       const email = normalizeEmail(body.email);
+      if (!checkRateLimit(email, 'recovery-email', 10, 15 * 60 * 1000)) {
+        sendJson(res, 429, { error: 'Too many recovery attempts. Please try again later.' });
+        return;
+      }
       const user = db
         .prepare(
           'SELECT kdf_salt, kdf_iterations, recovery_encrypted_vault_key, recovery_key_iv FROM users WHERE email = ?'
@@ -350,38 +418,59 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/auth/recover') {
       const body = await readJson(req, 64 * 1024);
       const email = normalizeEmail(body.email);
-      const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+      if (!checkRateLimit(email, 'recover-email', 10, 15 * 60 * 1000)) {
+        sendJson(res, 429, { error: 'Too many recovery attempts. Please try again later.' });
+        return;
+      }
+      const newKdfIterations = validateKdfIterations(body.newKdfIterations);
       if (
-        !user ||
-        !verifySecret(
-          String(body.recoveryVerifier || ''),
-          user.recovery_verifier_hash,
-          user.recovery_verifier_salt
-        )
+        newKdfIterations === null ||
+        !validateShortField(body.newKdfSalt, 256) ||
+        !validateShortField(body.newAuthKey, 512) ||
+        !validateShortField(body.newEncryptedVaultKey, 1024) ||
+        !validateShortField(body.newVaultKeyIv, 256)
       ) {
+        sendJson(res, 400, { error: 'Invalid recovery vault parameters.' });
+        return;
+      }
+
+      const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+      const suppliedVerifier = String(body.recoveryVerifier || '');
+      const valid = user
+        ? await verifySecret(suppliedVerifier, user.recovery_verifier_hash, user.recovery_verifier_salt)
+        : (await verifySecret(suppliedVerifier, DUMMY_HASH_HEX, DUMMY_SALT_HEX), false);
+
+      if (!user || !valid) {
         sendJson(res, 401, { error: 'Recovery key did not match this account.' });
         return;
       }
-      const nextAuth = hashSecret(String(body.newAuthKey));
-      db.prepare(
-        `UPDATE users SET
-          kdf_salt = ?,
-          kdf_iterations = ?,
-          auth_hash = ?,
-          auth_salt = ?,
-          encrypted_vault_key = ?,
-          vault_key_iv = ?
-        WHERE id = ?`
-      ).run(
-        String(body.newKdfSalt),
-        Number(body.newKdfIterations),
-        nextAuth.hash,
-        nextAuth.salt,
-        String(body.newEncryptedVaultKey),
-        String(body.newVaultKeyIv),
-        user.id
-      );
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+      const nextAuth = await hashSecret(String(body.newAuthKey));
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `UPDATE users SET
+            kdf_salt = ?,
+            kdf_iterations = ?,
+            auth_hash = ?,
+            auth_salt = ?,
+            encrypted_vault_key = ?,
+            vault_key_iv = ?
+          WHERE id = ?`
+        ).run(
+          String(body.newKdfSalt),
+          newKdfIterations,
+          nextAuth.hash,
+          nextAuth.salt,
+          String(body.newEncryptedVaultKey),
+          String(body.newVaultKeyIv),
+          user.id
+        );
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+        db.exec('COMMIT');
+      } catch (txErr) {
+        db.exec('ROLLBACK');
+        throw txErr;
+      }
       const token = issueSession(user.id);
       sendJson(res, 200, {
         token,
@@ -413,26 +502,40 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (req.method === 'GET') {
-        const since = Number(url.searchParams.get('since') || 0);
-        const notes = db
+        const since = Math.max(0, Number(url.searchParams.get('since') || 0) || 0);
+        const rawNotes = db
           .prepare(
             `SELECT id, ciphertext, iv, sync_version AS syncVersion, is_deleted AS isDeleted,
                     updated_at AS updatedAt, server_updated_at AS serverUpdatedAt
              FROM encrypted_notes
              WHERE user_id = ? AND server_updated_at > ?
-             ORDER BY server_updated_at ASC`
+             ORDER BY server_updated_at ASC
+             LIMIT ?`
           )
-          .all(auth.userId, since);
-        const folders = db
+          .all(auth.userId, since, SYNC_PAGE_LIMIT + 1);
+        const rawFolders = db
           .prepare(
             `SELECT id, ciphertext, iv, sync_version AS syncVersion, is_deleted AS isDeleted,
                     updated_at AS updatedAt, server_updated_at AS serverUpdatedAt
              FROM encrypted_folders
              WHERE user_id = ? AND server_updated_at > ?
-             ORDER BY server_updated_at ASC`
+             ORDER BY server_updated_at ASC
+             LIMIT ?`
           )
-          .all(auth.userId, since);
-        sendJson(res, 200, { serverTime: Date.now(), notes, folders });
+          .all(auth.userId, since, SYNC_PAGE_LIMIT + 1);
+
+        const hasMore = rawNotes.length > SYNC_PAGE_LIMIT || rawFolders.length > SYNC_PAGE_LIMIT;
+        const notes = rawNotes.slice(0, SYNC_PAGE_LIMIT);
+        const folders = rawFolders.slice(0, SYNC_PAGE_LIMIT);
+        const cursorTime = hasMore
+          ? Math.max(
+              since,
+              notes.length ? notes[notes.length - 1].serverUpdatedAt : since,
+              folders.length ? folders[folders.length - 1].serverUpdatedAt : since
+            )
+          : Date.now();
+
+        sendJson(res, 200, { serverTime: cursorTime, notes, folders, hasMore });
         return;
       }
 
@@ -441,7 +544,10 @@ const server = http.createServer(async (req, res) => {
         const now = Date.now();
         const incomingNotes = Array.isArray(body.notes) ? body.notes.slice(0, 500) : [];
         const incomingFolders = Array.isArray(body.folders) ? body.folders.slice(0, 200) : [];
-        const since = Number(body.since || 0);
+        const since = Math.max(0, Number(body.since || 0) || 0);
+
+        const acceptedNoteIds = new Set();
+        const acceptedFolderIds = new Set();
 
         const upsertNote = db.prepare(`
           INSERT INTO encrypted_notes (id, user_id, ciphertext, iv, sync_version, is_deleted, updated_at, server_updated_at)
@@ -469,58 +575,93 @@ const server = http.createServer(async (req, res) => {
           WHERE excluded.updated_at >= encrypted_folders.updated_at
         `);
 
-        for (const n of incomingNotes) {
-          if (!n.id || !n.ciphertext || !n.iv) continue;
-          upsertNote.run(
-            String(n.id),
-            auth.userId,
-            String(n.ciphertext),
-            String(n.iv),
-            Number(n.syncVersion || 1),
-            n.isDeleted ? 1 : 0,
-            Number(n.updatedAt || now),
-            now
-          );
+        // Atomic batch transaction for efficiency and crash safety
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const n of incomingNotes) {
+            if (!n || !n.id || !n.ciphertext || !n.iv) continue;
+            const id = String(n.id).slice(0, 128);
+            const result = upsertNote.run(
+              id,
+              auth.userId,
+              String(n.ciphertext),
+              String(n.iv),
+              Number(n.syncVersion || 1),
+              n.isDeleted ? 1 : 0,
+              Number(n.updatedAt || now),
+              now
+            );
+            if (result.changes > 0) acceptedNoteIds.add(id);
+          }
+
+          for (const f of incomingFolders) {
+            if (!f || !f.id || !f.ciphertext || !f.iv) continue;
+            const id = String(f.id).slice(0, 128);
+            const result = upsertFolder.run(
+              id,
+              auth.userId,
+              String(f.ciphertext),
+              String(f.iv),
+              Number(f.syncVersion || 1),
+              f.isDeleted ? 1 : 0,
+              Number(f.updatedAt || now),
+              now
+            );
+            if (result.changes > 0) acceptedFolderIds.add(id);
+          }
+          db.exec('COMMIT');
+        } catch (txErr) {
+          db.exec('ROLLBACK');
+          throw txErr;
         }
 
-        for (const f of incomingFolders) {
-          if (!f.id || !f.ciphertext || !f.iv) continue;
-          upsertFolder.run(
-            String(f.id),
-            auth.userId,
-            String(f.ciphertext),
-            String(f.iv),
-            Number(f.syncVersion || 1),
-            f.isDeleted ? 1 : 0,
-            Number(f.updatedAt || now),
-            now
-          );
-        }
-
-        const remoteNotes = db
+        const rawNotes = db
           .prepare(
             `SELECT id, ciphertext, iv, sync_version AS syncVersion, is_deleted AS isDeleted,
                     updated_at AS updatedAt, server_updated_at AS serverUpdatedAt
              FROM encrypted_notes
              WHERE user_id = ? AND server_updated_at > ?
-             ORDER BY server_updated_at ASC`
+             ORDER BY server_updated_at ASC
+             LIMIT ?`
           )
-          .all(auth.userId, since);
+          .all(auth.userId, since, SYNC_PAGE_LIMIT + 1);
 
-        const remoteFolders = db
+        const rawFolders = db
           .prepare(
             `SELECT id, ciphertext, iv, sync_version AS syncVersion, is_deleted AS isDeleted,
                     updated_at AS updatedAt, server_updated_at AS serverUpdatedAt
              FROM encrypted_folders
              WHERE user_id = ? AND server_updated_at > ?
-             ORDER BY server_updated_at ASC`
+             ORDER BY server_updated_at ASC
+             LIMIT ?`
           )
-          .all(auth.userId, since);
+          .all(auth.userId, since, SYNC_PAGE_LIMIT + 1);
+
+        const hasMore = rawNotes.length > SYNC_PAGE_LIMIT || rawFolders.length > SYNC_PAGE_LIMIT;
+        const pageNotes = rawNotes.slice(0, SYNC_PAGE_LIMIT);
+        const pageFolders = rawFolders.slice(0, SYNC_PAGE_LIMIT);
+
+        // Do not echo back records we just accepted from this same client in this request
+        const remoteNotes = pageNotes.filter(
+          (row) => !(acceptedNoteIds.has(row.id) && row.serverUpdatedAt === now)
+        );
+        const remoteFolders = pageFolders.filter(
+          (row) => !(acceptedFolderIds.has(row.id) && row.serverUpdatedAt === now)
+        );
+
+        const cursorTime = hasMore
+          ? Math.max(
+              since,
+              pageNotes.length ? pageNotes[pageNotes.length - 1].serverUpdatedAt : since,
+              pageFolders.length ? pageFolders[pageFolders.length - 1].serverUpdatedAt : since
+            )
+          : now;
 
         sendJson(res, 200, {
-          serverTime: now,
+          serverTime: cursorTime,
           notes: remoteNotes,
           folders: remoteFolders,
+          hasMore,
         });
         return;
       }

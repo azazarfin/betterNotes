@@ -12,16 +12,16 @@ import com.betternotes.app.domain.io.WebImageDownloader
 class BetterNotesApp : Application() {
     lateinit var database: BetterNotesDatabase
         private set
-    lateinit var settingsStore: SettingsStore
-        private set
     lateinit var keyStoreManager: DeviceKeyStoreManager
+        private set
+    lateinit var settingsStore: SettingsStore
         private set
     lateinit var vaultRepository: VaultRepository
         private set
-    lateinit var documentImporter: DocumentImporter
-        private set
-    lateinit var webImageDownloader: WebImageDownloader
-        private set
+
+    // Lazily initialized so cold app startup stays fast and skips PDFBox/OkHttp setup until needed
+    val documentImporter: DocumentImporter by lazy { DocumentImporter(applicationContext) }
+    val webImageDownloader: WebImageDownloader by lazy { WebImageDownloader(applicationContext) }
 
     override fun onCreate() {
         super.onCreate()
@@ -29,12 +29,13 @@ class BetterNotesApp : Application() {
             applicationContext,
             BetterNotesDatabase::class.java,
             "betternotes_encrypted.db"
-        ).fallbackToDestructiveMigration(dropAllTables = false).build()
+        )
+            .addMigrations(BetterNotesDatabase.MIGRATION_1_2)
+            .fallbackToDestructiveMigration(dropAllTables = false)
+            .build()
 
-        settingsStore = SettingsStore(applicationContext)
         keyStoreManager = DeviceKeyStoreManager(applicationContext)
-        vaultRepository = VaultRepository(database, settingsStore, keyStoreManager)
-        documentImporter = DocumentImporter(applicationContext)
-        webImageDownloader = WebImageDownloader(applicationContext)
+        settingsStore = SettingsStore(applicationContext, keyStoreManager)
+        vaultRepository = VaultRepository(applicationContext, database, settingsStore, keyStoreManager)
     }
 }

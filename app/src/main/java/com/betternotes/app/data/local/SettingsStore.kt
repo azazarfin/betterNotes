@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.betternotes.app.BuildConfig
+import com.betternotes.app.data.crypto.DeviceKeyStoreManager
 import com.betternotes.app.domain.model.SyncBackendType
 import com.betternotes.app.domain.model.ThemePreference
 import com.betternotes.app.domain.model.WebImagePastePreference
@@ -28,6 +29,7 @@ data class AccountVaultMeta(
     val userId: String,
     val email: String,
     val sessionToken: String,
+    val refreshToken: String = "",
     val kdfSalt: String,
     val kdfIterations: Int,
     val encryptedVaultKey: String,
@@ -71,13 +73,18 @@ data class AppSettings(
     }
 }
 
-class SettingsStore(private val context: Context) {
+class SettingsStore(
+    private val context: Context,
+    private val keyStoreManager: DeviceKeyStoreManager
+) {
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         val mode = prefs[KEY_AUTH_MODE]?.let { runCatching { AuthMode.valueOf(it) }.getOrNull() }
             ?: AuthMode.UNSET
         val userId = prefs[KEY_USER_ID]
         val email = prefs[KEY_EMAIL]
-        val token = prefs[KEY_SESSION_TOKEN]
+        val storedToken = prefs[KEY_SESSION_TOKEN]
+        val token = storedToken?.let { keyStoreManager.decryptLocalSecret(it) }
+        val refreshToken = prefs[KEY_REFRESH_TOKEN]?.let { keyStoreManager.decryptLocalSecret(it) }.orEmpty()
         val salt = prefs[KEY_KDF_SALT]
         val iterations = prefs[KEY_KDF_ITERATIONS] ?: 310_000
         val encKey = prefs[KEY_ENC_VAULT_KEY]
@@ -98,6 +105,7 @@ class SettingsStore(private val context: Context) {
                 userId = userId,
                 email = email,
                 sessionToken = token,
+                refreshToken = refreshToken,
                 kdfSalt = salt,
                 kdfIterations = iterations,
                 encryptedVaultKey = encKey,
@@ -138,6 +146,22 @@ class SettingsStore(private val context: Context) {
 
     suspend fun current(): AppSettings = settingsFlow.first()
 
+    /**
+     * Migrates any pre-hardening plaintext session token in DataStore to Keystore-wrapped storage.
+     */
+    suspend fun migratePlaintextTokensIfNeeded() {
+        context.dataStore.edit { prefs ->
+            val rawToken = prefs[KEY_SESSION_TOKEN]
+            if (!rawToken.isNullOrBlank() && !keyStoreManager.isEncryptedLocalSecret(rawToken)) {
+                prefs[KEY_SESSION_TOKEN] = keyStoreManager.encryptLocalSecret(rawToken)
+            }
+            val rawRefresh = prefs[KEY_REFRESH_TOKEN]
+            if (!rawRefresh.isNullOrBlank() && !keyStoreManager.isEncryptedLocalSecret(rawRefresh)) {
+                prefs[KEY_REFRESH_TOKEN] = keyStoreManager.encryptLocalSecret(rawRefresh)
+            }
+        }
+    }
+
     suspend fun setDeviceOnlyMode() {
         context.dataStore.edit { prefs ->
             prefs[KEY_AUTH_MODE] = AuthMode.DEVICE_ONLY.name
@@ -145,11 +169,20 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun saveAccountSession(meta: AccountVaultMeta) {
+        val encToken = keyStoreManager.encryptLocalSecret(meta.sessionToken)
+        val encRefresh = if (meta.refreshToken.isNotBlank()) {
+            keyStoreManager.encryptLocalSecret(meta.refreshToken)
+        } else ""
         context.dataStore.edit { prefs ->
             prefs[KEY_AUTH_MODE] = AuthMode.ACCOUNT.name
             prefs[KEY_USER_ID] = meta.userId
             prefs[KEY_EMAIL] = meta.email
-            prefs[KEY_SESSION_TOKEN] = meta.sessionToken
+            prefs[KEY_SESSION_TOKEN] = encToken
+            if (encRefresh.isNotBlank()) {
+                prefs[KEY_REFRESH_TOKEN] = encRefresh
+            } else {
+                prefs.remove(KEY_REFRESH_TOKEN)
+            }
             prefs[KEY_KDF_SALT] = meta.kdfSalt
             prefs[KEY_KDF_ITERATIONS] = meta.kdfIterations
             prefs[KEY_ENC_VAULT_KEY] = meta.encryptedVaultKey
@@ -159,12 +192,26 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    suspend fun updateSessionTokens(sessionToken: String, refreshToken: String) {
+        val encToken = keyStoreManager.encryptLocalSecret(sessionToken)
+        val encRefresh = if (refreshToken.isNotBlank()) {
+            keyStoreManager.encryptLocalSecret(refreshToken)
+        } else ""
+        context.dataStore.edit { prefs ->
+            prefs[KEY_SESSION_TOKEN] = encToken
+            if (encRefresh.isNotBlank()) {
+                prefs[KEY_REFRESH_TOKEN] = encRefresh
+            }
+        }
+    }
+
     suspend fun clearAccountToWelcome() {
         context.dataStore.edit { prefs ->
             prefs[KEY_AUTH_MODE] = AuthMode.UNSET.name
             prefs.remove(KEY_USER_ID)
             prefs.remove(KEY_EMAIL)
             prefs.remove(KEY_SESSION_TOKEN)
+            prefs.remove(KEY_REFRESH_TOKEN)
             prefs.remove(KEY_KDF_SALT)
             prefs.remove(KEY_KDF_ITERATIONS)
             prefs.remove(KEY_ENC_VAULT_KEY)
@@ -234,6 +281,7 @@ class SettingsStore(private val context: Context) {
         private val KEY_USER_ID = stringPreferencesKey("user_id")
         private val KEY_EMAIL = stringPreferencesKey("email")
         private val KEY_SESSION_TOKEN = stringPreferencesKey("session_token")
+        private val KEY_REFRESH_TOKEN = stringPreferencesKey("refresh_token")
         private val KEY_KDF_SALT = stringPreferencesKey("kdf_salt")
         private val KEY_KDF_ITERATIONS = intPreferencesKey("kdf_iterations")
         private val KEY_ENC_VAULT_KEY = stringPreferencesKey("enc_vault_key")

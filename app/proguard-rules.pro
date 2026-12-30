@@ -1,13 +1,7 @@
 # BetterNotes R8 / ProGuard rules
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 
-# Kotlinx Serialization models & sync DTOs
--keep class kotlinx.serialization.** { *; }
--keep class com.betternotes.app.domain.model.** { *; }
--keep class com.betternotes.app.data.sync.** { *; }
--keep class com.betternotes.app.data.local.** { *; }
-
-# Keep @Serializable companions and generated serializers
+# Keep @Serializable companions and generated serializers (kotlinx-serialization consumer rules handle models)
 -keepclassmembers class * {
     *** Companion;
 }
@@ -15,8 +9,14 @@
     public static ** serializer(...);
 }
 
-# PdfBox-Android uses reflection for fonts & PDF filters
--keep class com.tom_roush.pdfbox.** { *; }
+# PdfBox-Android: keep only text-extraction & font decoding packages actually used by DocumentImporter
+-keep class com.tom_roush.pdfbox.android.** { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.PDDocument { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.font.** { *; }
+-keep class com.tom_roush.pdfbox.text.** { *; }
+-keep class com.tom_roush.pdfbox.filter.** { *; }
+-keep class com.tom_roush.pdfbox.contentstream.** { *; }
+-keep class com.tom_roush.fontbox.** { *; }
 -dontwarn com.tom_roush.pdfbox.**
 -dontwarn org.bouncycastle.**
 -dontwarn java.awt.**

@@ -43,6 +43,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.betternotes.app.data.crypto.VaultCrypto
 import com.betternotes.app.ui.components.EditorialPrimaryButton
 import com.betternotes.app.ui.components.EditorialSecondaryButton
 import com.betternotes.app.ui.theme.EditorialTheme
@@ -139,7 +140,7 @@ fun VaultLockScreen(
                             password = it
                             onClearError()
                         },
-                        placeholder = if (recoveryMode) "At least 6 characters" else "Enter password to decrypt",
+                        placeholder = if (recoveryMode) "At least ${VaultCrypto.MIN_NEW_PASSWORD_LENGTH} characters" else "Enter password to decrypt",
                         keyboardType = KeyboardType.Password,
                         visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
@@ -182,7 +183,7 @@ fun VaultLockScreen(
                         EditorialPrimaryButton(
                             text = "Reset password & unlock",
                             onClick = { onRecoverWithKey(recoveryKey, password) },
-                            enabled = recoveryKey.isNotBlank() && password.length >= 6,
+                            enabled = recoveryKey.isNotBlank() && password.length >= VaultCrypto.MIN_NEW_PASSWORD_LENGTH,
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {

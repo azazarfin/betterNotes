@@ -266,17 +266,17 @@ data class Note(
             }
         }
         val clean = sb.toString()
-            .replace(Regex("\\*\\*\\*(.*?)\\*\\*\\*"), "$1")
-            .replace(Regex("\\*\\*(.*?)\\*\\*"), "$1")
-            .replace(Regex("__(.*?)__"), "$1")
-            .replace(Regex("~~(.*?)~~"), "$1")
-            .replace(Regex("==(.*?)=="), "$1")
-            .replace(Regex("`([^`]+)`"), "$1")
-            .replace(Regex("\\*([^\\s*](?:[^*\n]*?[^\\s*])?)\\*"), "$1")
-            .replace(Regex("!\\[([^]]*)]\\([^)]+\\)"), "")
-            .replace(Regex("\\[([^]]+)]\\([^)]+\\)"), "$1")
-            .replace(Regex("\\\\([.\\-+!#])"), "$1")
-            .replace(Regex("\\\\\\((.+?)\\\\\\)"), "$1")
+            .replace(RX_BOLD_ITALIC, "$1")
+            .replace(RX_BOLD, "$1")
+            .replace(RX_BOLD_UNDER, "$1")
+            .replace(RX_STRIKE, "$1")
+            .replace(RX_HIGHLIGHT, "$1")
+            .replace(RX_INLINE_CODE, "$1")
+            .replace(RX_ITALIC, "$1")
+            .replace(RX_IMAGE, "")
+            .replace(RX_LINK, "$1")
+            .replace(RX_ESCAPED_PUNCT, "$1")
+            .replace(RX_PAREN_MATH, "$1")
             .trim()
         return if (clean.length > maxChars) clean.take(maxChars).trimEnd() + "…" else clean
     }
@@ -311,6 +311,18 @@ data class Note(
     }
 
     companion object {
+        private val RX_BOLD_ITALIC = Regex("\\*\\*\\*(.*?)\\*\\*\\*")
+        private val RX_BOLD = Regex("\\*\\*(.*?)\\*\\*")
+        private val RX_BOLD_UNDER = Regex("__(.*?)__")
+        private val RX_STRIKE = Regex("~~(.*?)~~")
+        private val RX_HIGHLIGHT = Regex("==(.*?)==")
+        private val RX_INLINE_CODE = Regex("`([^`]+)`")
+        private val RX_ITALIC = Regex("\\*([^\\s*](?:[^*\n]*?[^\\s*])?)\\*")
+        private val RX_IMAGE = Regex("!\\[([^]]*)]\\([^)]+\\)")
+        private val RX_LINK = Regex("\\[([^]]+)]\\([^)]+\\)")
+        private val RX_ESCAPED_PUNCT = Regex("\\\\([.\\-+!#])")
+        private val RX_PAREN_MATH = Regex("\\\\\\((.+?)\\\\\\)")
+
         fun fromPayload(
             id: String,
             payload: NoteContentPayload,

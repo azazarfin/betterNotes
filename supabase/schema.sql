@@ -67,3 +67,24 @@ create policy "Users manage own encrypted folders"
   for all
   using (auth.uid() = user_id)
   with check (auth.uid() = user_id);
+
+-- Server-side Last-Write-Wins (LWW) guard: prevent stale offline edits from overwriting newer rows.
+create or replace function public.betternotes_enforce_lww()
+returns trigger as $$
+begin
+  if new.updated_at < old.updated_at then
+    return null;
+  end if;
+  return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists trg_encrypted_notes_lww on public.encrypted_notes;
+create trigger trg_encrypted_notes_lww
+  before update on public.encrypted_notes
+  for each row execute function public.betternotes_enforce_lww();
+
+drop trigger if exists trg_encrypted_folders_lww on public.encrypted_folders;
+create trigger trg_encrypted_folders_lww
+  before update on public.encrypted_folders
+  for each row execute function public.betternotes_enforce_lww();

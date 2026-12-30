@@ -203,11 +203,15 @@ fun EditorialTableCard(
                             .padding(vertical = 10.dp)
                     ) {
                         for (c in 0 until colCount) {
+                            val headerCell = headers.getOrElse(c) { "" }
+                            val formattedHeader = remember(headerCell, colors) {
+                                RichInlineTextFormatter.format(headerCell, colors, colors.inkPrimary)
+                            }
                             val headerStyle = MaterialTheme.typography.labelLarge.let { s ->
                                 s.copy(fontSize = s.fontSize * textScale, lineHeight = s.lineHeight * textScale)
                             }
                             Text(
-                                text = RichInlineTextFormatter.format(headers.getOrElse(c) { "" }, colors, colors.inkPrimary),
+                                text = formattedHeader,
                                 style = headerStyle,
                                 color = colors.inkPrimary,
                                 modifier = Modifier
@@ -230,11 +234,14 @@ fun EditorialTableCard(
                     ) {
                         for (c in 0 until colCount) {
                             val cell = row.getOrElse(c) { "" }
+                            val formattedCell = remember(cell, colors) {
+                                RichInlineTextFormatter.format(cell, colors, colors.inkPrimary)
+                            }
                             val cellStyle = MaterialTheme.typography.bodyMedium.let { s ->
                                 s.copy(fontSize = s.fontSize * textScale, lineHeight = s.lineHeight * textScale)
                             }
                             Text(
-                                text = RichInlineTextFormatter.format(cell, colors, colors.inkPrimary),
+                                text = formattedCell,
                                 style = cellStyle,
                                 color = colors.inkPrimary,
                                 modifier = Modifier

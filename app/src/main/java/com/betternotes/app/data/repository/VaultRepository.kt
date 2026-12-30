@@ -1,5 +1,6 @@
 package com.betternotes.app.data.repository
 
+import android.content.Context
 import com.betternotes.app.data.crypto.DeviceKeyStoreManager
 import com.betternotes.app.data.crypto.VaultCrypto
 import com.betternotes.app.data.local.AccountVaultMeta
@@ -19,6 +20,7 @@ import com.betternotes.app.data.sync.SyncException
 import com.betternotes.app.domain.model.Folder
 import com.betternotes.app.domain.model.FolderPayload
 import com.betternotes.app.domain.model.Note
+import com.betternotes.app.domain.model.NoteBlock
 import com.betternotes.app.domain.model.NoteContentPayload
 import com.betternotes.app.domain.model.SyncBackendType
 import kotlinx.coroutines.Dispatchers
@@ -29,11 +31,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.Arrays
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
 
 sealed class VaultLockState {
     data object Loading : VaultLockState()
@@ -58,6 +67,22 @@ data class SignUpSuccess(
     val migratedLocalNotesCount: Int
 )
 
+private data class CachedNoteEntry(
+    val ciphertext: String,
+    val iv: String,
+    val syncVersion: Long,
+    val isDirty: Boolean,
+    val note: Note
+)
+
+private data class CachedFolderEntry(
+    val ciphertext: String,
+    val iv: String,
+    val syncVersion: Long,
+    val isDirty: Boolean,
+    val folder: Folder
+)
+
 private val vaultJson = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
@@ -65,6 +90,7 @@ private val vaultJson = Json {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VaultRepository(
+    private val appContext: Context,
     private val database: BetterNotesDatabase,
     private val settingsStore: SettingsStore,
     private val keyStoreManager: DeviceKeyStoreManager
@@ -74,6 +100,14 @@ class VaultRepository(
 
     @Volatile
     private var activeVaultKey: ByteArray? = null
+
+    @Volatile
+    private var backgroundedAtMs: Long = 0L
+
+    private val decryptedNoteCache = ConcurrentHashMap<String, CachedNoteEntry>()
+    private val decryptedFolderCache = ConcurrentHashMap<String, CachedFolderEntry>()
+    private val syncMutex = Mutex()
+    private val syncQueuedAgain = AtomicBoolean(false)
 
     private val _lockState = MutableStateFlow<VaultLockState>(VaultLockState.Loading)
     val lockState: StateFlow<VaultLockState> = _lockState.asStateFlow()
@@ -90,6 +124,10 @@ class VaultRepository(
     }
 
     suspend fun initializeSession() = withContext(Dispatchers.IO) {
+        // Migrate any legacy plaintext tokens to Keystore-wrapped storage & prune stale exported PDFs
+        runCatching { settingsStore.migratePlaintextTokensIfNeeded() }
+        pruneStaleExports()
+
         val settings = settingsStore.current()
         _syncStatus.value = SyncStatus(lastSyncedAt = settings.lastSyncTime)
         when (settings.authMode) {
@@ -109,11 +147,34 @@ class VaultRepository(
                 if (meta == null) {
                     _lockState.value = VaultLockState.Onboarding
                 } else {
+                    val hasBioKey = keyStoreManager.hasBiometricVaultKey()
+                    if (settings.biometricEnabled && !hasBioKey) {
+                        settingsStore.setBiometricEnabled(false)
+                    }
                     _lockState.value = VaultLockState.Locked(
                         email = meta.email,
-                        biometricAvailable = settings.biometricEnabled && keyStoreManager.hasBiometricVaultKey()
+                        biometricAvailable = settings.biometricEnabled && hasBioKey
                     )
                 }
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        val state = _lockState.value
+        if (state is VaultLockState.Unlocked && !state.isDeviceOnly) {
+            backgroundedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun onAppForegrounded() {
+        val bgAt = backgroundedAtMs
+        backgroundedAtMs = 0L
+        if (bgAt <= 0L) return
+        val state = _lockState.value
+        if (state is VaultLockState.Unlocked && !state.isDeviceOnly) {
+            if (System.currentTimeMillis() - bgAt >= AUTO_LOCK_TIMEOUT_MS) {
+                lockVault()
             }
         }
     }
@@ -133,34 +194,25 @@ class VaultRepository(
         require(cleanEmail.contains("@") && cleanEmail.contains(".")) {
             "Please enter a valid email address."
         }
-        require(password.length >= 6) {
-            "Use at least 6 characters for your password."
+        require(password.length >= VaultCrypto.MIN_NEW_PASSWORD_LENGTH) {
+            "Use at least ${VaultCrypto.MIN_NEW_PASSWORD_LENGTH} characters for your password."
         }
 
         val settings = settingsStore.current()
         val backend = activeSyncBackend()
 
-        // In Supabase mode, deterministic email salt ensures login can derive the same authKey
+        // In Supabase mode: derive login authKey with the deterministic email salt so login
+        // reproduces the Supabase Auth password, while wrapping the MVK with a SEPARATE random salt!
         val bundle = if (settings.syncBackendType == SyncBackendType.SUPABASE) {
-            val saltResp = backend.fetchSalt(cleanEmail)
-            val vaultKey = VaultCrypto.generateRandomKey()
-            val recoveryKey = VaultCrypto.generateRecoveryKey()
-            val pwdKeys = VaultCrypto.derivePasswordKeys(password, saltResp.kdfSalt, saltResp.kdfIterations)
-            val recKeys = VaultCrypto.deriveRecoveryKeys(recoveryKey, saltResp.kdfSalt)
-            val wrappedPwd = VaultCrypto.encryptBytes(vaultKey, pwdKeys.wrapKey, "vault-key-password")
-            val wrappedRec = VaultCrypto.encryptBytes(vaultKey, recKeys.recoveryWrapKey, "vault-key-recovery")
-            com.betternotes.app.data.crypto.NewVaultBundle(
-                vaultKey = vaultKey,
-                kdfSaltBase64 = saltResp.kdfSalt,
-                kdfIterations = saltResp.kdfIterations,
-                authKeyBase64 = pwdKeys.authKeyBase64,
-                encryptedVaultKeyBase64 = wrappedPwd.ciphertextBase64,
-                vaultKeyIvBase64 = wrappedPwd.ivBase64,
-                recoveryKeyFormatted = recoveryKey,
-                recoveryEncryptedVaultKeyBase64 = wrappedRec.ciphertextBase64,
-                recoveryKeyIvBase64 = wrappedRec.ivBase64,
-                recoveryVerifierBase64 = recKeys.recoveryVerifierBase64
-            )
+            val authSaltResp = backend.fetchSalt(cleanEmail)
+            val safeIters = VaultCrypto.validateServerKdfIterations(authSaltResp.kdfIterations)
+            val authPwdKeys = VaultCrypto.derivePasswordKeys(password, authSaltResp.kdfSalt, safeIters)
+            val vaultBundle = VaultCrypto.createNewVaultBundle(password, safeIters)
+            try {
+                vaultBundle.copy(authKeyBase64 = authPwdKeys.authKeyBase64)
+            } finally {
+                Arrays.fill(authPwdKeys.wrapKey, 0.toByte())
+            }
         } else {
             VaultCrypto.createNewVaultBundle(password)
         }
@@ -183,6 +235,7 @@ class VaultRepository(
             userId = response.userId,
             email = cleanEmail,
             sessionToken = response.token,
+            refreshToken = response.refreshToken,
             kdfSalt = bundle.kdfSaltBase64,
             kdfIterations = bundle.kdfIterations,
             encryptedVaultKey = bundle.encryptedVaultKeyBase64,
@@ -192,9 +245,9 @@ class VaultRepository(
         )
         settingsStore.saveAccountSession(meta)
 
-        // Seamless migration: encrypt any existing on-device ("Skip") notes & folders under the new account vault key
         val migratedCount = migrateLocalVaultToAccount(newScope = response.userId, newVaultKey = bundle.vaultKey)
 
+        clearDecryptionCaches()
         activeVaultKey = bundle.vaultKey
         _lockState.value = VaultLockState.Unlocked(
             isDeviceOnly = false,
@@ -215,14 +268,20 @@ class VaultRepository(
         val cleanEmail = email.trim().lowercase()
         val backend = activeSyncBackend()
         val saltResp = backend.fetchSalt(cleanEmail)
-        val pwdKeys = VaultCrypto.derivePasswordKeys(password, saltResp.kdfSalt, saltResp.kdfIterations)
-        val resp = backend.login(cleanEmail, pwdKeys.authKeyBase64)
+        val safeAuthIters = VaultCrypto.validateServerKdfIterations(saltResp.kdfIterations)
+        val pwdKeys = VaultCrypto.derivePasswordKeys(password, saltResp.kdfSalt, safeAuthIters)
+        val resp = try {
+            backend.login(cleanEmail, pwdKeys.authKeyBase64)
+        } finally {
+            Arrays.fill(pwdKeys.wrapKey, 0.toByte())
+        }
 
+        val safeVaultIters = VaultCrypto.validateServerKdfIterations(resp.kdfIterations)
         val vaultKey = runCatching {
             VaultCrypto.unwrapVaultKeyWithPassword(
                 password = password,
                 saltBase64 = resp.kdfSalt.ifBlank { saltResp.kdfSalt },
-                iterations = resp.kdfIterations,
+                iterations = safeVaultIters,
                 encryptedVaultKeyBase64 = resp.encryptedVaultKey,
                 vaultKeyIvBase64 = resp.vaultKeyIv
             )
@@ -234,8 +293,9 @@ class VaultRepository(
             userId = resp.userId,
             email = cleanEmail,
             sessionToken = resp.token,
+            refreshToken = resp.refreshToken,
             kdfSalt = resp.kdfSalt.ifBlank { saltResp.kdfSalt },
-            kdfIterations = resp.kdfIterations,
+            kdfIterations = safeVaultIters,
             encryptedVaultKey = resp.encryptedVaultKey,
             vaultKeyIv = resp.vaultKeyIv,
             recoveryEncryptedVaultKey = resp.recoveryEncryptedVaultKey,
@@ -245,6 +305,7 @@ class VaultRepository(
         settingsStore.setLastSyncTime(0L)
 
         val migrated = migrateLocalVaultToAccount(newScope = resp.userId, newVaultKey = vaultKey)
+        clearDecryptionCaches()
         activeVaultKey = vaultKey
         _lockState.value = VaultLockState.Unlocked(
             isDeviceOnly = false,
@@ -259,17 +320,19 @@ class VaultRepository(
     suspend fun unlockWithPassword(password: String) = withContext(Dispatchers.IO) {
         val meta = settingsStore.current().accountMeta
             ?: throw SyncException("No signed-in account found.")
+        val safeIters = VaultCrypto.validateServerKdfIterations(meta.kdfIterations)
         val vaultKey = runCatching {
             VaultCrypto.unwrapVaultKeyWithPassword(
                 password = password,
                 saltBase64 = meta.kdfSalt,
-                iterations = meta.kdfIterations,
+                iterations = safeIters,
                 encryptedVaultKeyBase64 = meta.encryptedVaultKey,
                 vaultKeyIvBase64 = meta.vaultKeyIv
             )
         }.getOrElse {
             throw SyncException("Incorrect password. Please try again.")
         }
+        clearDecryptionCaches()
         activeVaultKey = vaultKey
         _lockState.value = VaultLockState.Unlocked(
             isDeviceOnly = false,
@@ -279,9 +342,16 @@ class VaultRepository(
         runCatching { syncNow() }
     }
 
-    suspend fun unlockAfterBiometricSuccess(): Boolean = withContext(Dispatchers.IO) {
+    fun createBiometricEncryptCipher(): Cipher? =
+        runCatching { keyStoreManager.createBiometricEncryptCipher() }.getOrNull()
+
+    fun createBiometricDecryptCipher(): Cipher? =
+        keyStoreManager.createBiometricDecryptCipher()
+
+    suspend fun unlockAfterBiometricSuccess(authenticatedCipher: Cipher): Boolean = withContext(Dispatchers.IO) {
         val meta = settingsStore.current().accountMeta ?: return@withContext false
-        val vaultKey = keyStoreManager.loadBiometricVaultKey() ?: return@withContext false
+        val vaultKey = keyStoreManager.loadBiometricVaultKey(authenticatedCipher) ?: return@withContext false
+        clearDecryptionCaches()
         activeVaultKey = vaultKey
         _lockState.value = VaultLockState.Unlocked(
             isDeviceOnly = false,
@@ -292,10 +362,10 @@ class VaultRepository(
         true
     }
 
-    suspend fun setBiometricUnlock(enabled: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun setBiometricUnlock(enabled: Boolean, authenticatedCipher: Cipher? = null) = withContext(Dispatchers.IO) {
         val key = activeVaultKey
-        if (enabled && key != null) {
-            keyStoreManager.saveBiometricVaultKey(key)
+        if (enabled && key != null && authenticatedCipher != null) {
+            keyStoreManager.saveBiometricVaultKey(key, authenticatedCipher)
             settingsStore.setBiometricEnabled(true)
         } else {
             keyStoreManager.clearBiometricVaultKey()
@@ -308,10 +378,13 @@ class VaultRepository(
         recoveryKey: String,
         newPassword: String
     ) = withContext(Dispatchers.IO) {
-        require(newPassword.length >= 6) { "Use at least 6 characters for your new password." }
+        require(newPassword.length >= VaultCrypto.MIN_NEW_PASSWORD_LENGTH) {
+            "Use at least ${VaultCrypto.MIN_NEW_PASSWORD_LENGTH} characters for your new password."
+        }
         val cleanEmail = email.trim().lowercase()
         val backend = activeSyncBackend()
         val bundle = backend.fetchRecoveryBundle(cleanEmail)
+        val safeIters = VaultCrypto.validateServerKdfIterations(bundle.kdfIterations)
         val (vaultKey, recoveryVerifier) = runCatching {
             VaultCrypto.unwrapVaultKeyWithRecoveryKey(
                 recoveryKey = recoveryKey,
@@ -324,15 +397,19 @@ class VaultRepository(
         }
 
         // Keep bundle.kdfSalt so the user's saved recovery key stays valid after password reset
-        val pwdKeysSameSalt = VaultCrypto.derivePasswordKeys(newPassword, bundle.kdfSalt, bundle.kdfIterations)
-        val wrappedSameSalt = VaultCrypto.encryptBytes(vaultKey, pwdKeysSameSalt.wrapKey, "vault-key-password")
+        val pwdKeysSameSalt = VaultCrypto.derivePasswordKeys(newPassword, bundle.kdfSalt, safeIters)
+        val wrappedSameSalt = try {
+            VaultCrypto.encryptBytes(vaultKey, pwdKeysSameSalt.wrapKey, "vault-key-password")
+        } finally {
+            Arrays.fill(pwdKeysSameSalt.wrapKey, 0.toByte())
+        }
 
         val resp = backend.recoverAccount(
             RecoverVaultRequest(
                 email = cleanEmail,
                 recoveryVerifier = recoveryVerifier,
                 newKdfSalt = bundle.kdfSalt,
-                newKdfIterations = bundle.kdfIterations,
+                newKdfIterations = safeIters,
                 newAuthKey = pwdKeysSameSalt.authKeyBase64,
                 newEncryptedVaultKey = wrappedSameSalt.ciphertextBase64,
                 newVaultKeyIv = wrappedSameSalt.ivBase64
@@ -343,8 +420,9 @@ class VaultRepository(
             userId = resp.userId,
             email = cleanEmail,
             sessionToken = resp.token,
+            refreshToken = resp.refreshToken,
             kdfSalt = bundle.kdfSalt,
-            kdfIterations = bundle.kdfIterations,
+            kdfIterations = safeIters,
             encryptedVaultKey = wrappedSameSalt.ciphertextBase64,
             vaultKeyIv = wrappedSameSalt.ivBase64,
             recoveryEncryptedVaultKey = bundle.recoveryEncryptedVaultKey,
@@ -352,6 +430,7 @@ class VaultRepository(
         )
         settingsStore.saveAccountSession(meta)
         settingsStore.setLastSyncTime(0L)
+        clearDecryptionCaches()
         activeVaultKey = vaultKey
         _lockState.value = VaultLockState.Unlocked(
             isDeviceOnly = false,
@@ -380,13 +459,21 @@ class VaultRepository(
         }
         clearActiveKey()
         keyStoreManager.clearBiometricVaultKey()
+        // Purge all plaintext local attachments, cached web images, PDFs, and exported PDFs on sign-out
+        purgeAllPlaintextMediaDirs()
         settingsStore.clearAccountToWelcome()
         _lockState.value = VaultLockState.Onboarding
+    }
+
+    private fun clearDecryptionCaches() {
+        decryptedNoteCache.clear()
+        decryptedFolderCache.clear()
     }
 
     private fun clearActiveKey() {
         activeVaultKey?.let { Arrays.fill(it, 0.toByte()) }
         activeVaultKey = null
+        clearDecryptionCaches()
     }
 
     private suspend fun migrateLocalVaultToAccount(newScope: String, newVaultKey: ByteArray): Int {
@@ -448,10 +535,17 @@ class VaultRepository(
             flowOf(emptyList())
         } else {
             val key = activeVaultKey ?: return@flatMapLatest flowOf(emptyList())
-            noteDao.observeByScope(state.ownerScope).map { entities ->
-                entities.mapNotNull { decryptNoteEntity(it, key) }
-                    .sortedWith(compareByDescending<Note> { it.isPinned }.thenByDescending { it.updatedAt })
-            }
+            noteDao.observeByScope(state.ownerScope)
+                .map { entities ->
+                    val activeIds = HashSet<String>(entities.size)
+                    val notes = entities.mapNotNull { entity ->
+                        activeIds.add(entity.id)
+                        decryptNoteEntityCached(entity, key)
+                    }.sortedWith(compareByDescending<Note> { it.isPinned }.thenByDescending { it.updatedAt })
+                    decryptedNoteCache.keys.retainAll(activeIds)
+                    notes
+                }
+                .flowOn(Dispatchers.Default)
         }
     }
 
@@ -460,10 +554,17 @@ class VaultRepository(
             flowOf(emptyList())
         } else {
             val key = activeVaultKey ?: return@flatMapLatest flowOf(emptyList())
-            folderDao.observeByScope(state.ownerScope).map { entities ->
-                entities.mapNotNull { decryptFolderEntity(it, key) }
-                    .sortedBy { it.name.lowercase() }
-            }
+            folderDao.observeByScope(state.ownerScope)
+                .map { entities ->
+                    val activeIds = HashSet<String>(entities.size)
+                    val folders = entities.mapNotNull { entity ->
+                        activeIds.add(entity.id)
+                        decryptFolderEntityCached(entity, key)
+                    }.sortedBy { it.name.lowercase() }
+                    decryptedFolderCache.keys.retainAll(activeIds)
+                    folders
+                }
+                .flowOn(Dispatchers.Default)
         }
     }
 
@@ -471,7 +572,7 @@ class VaultRepository(
         val key = activeVaultKey ?: return@withContext null
         val entity = noteDao.getById(id) ?: return@withContext null
         if (entity.isDeleted) return@withContext null
-        decryptNoteEntity(entity, key)
+        decryptNoteEntityCached(entity, key)
     }
 
     suspend fun saveNote(note: Note): Note = withContext(Dispatchers.IO) {
@@ -479,20 +580,31 @@ class VaultRepository(
             ?: error("Vault is locked.")
         val key = activeVaultKey ?: error("Encryption key not unlocked.")
         val now = System.currentTimeMillis()
+        // Keep syncVersion strictly monotonic even when editor autosaves repeatedly from the same draft
+        val existingVersion = noteDao.getById(note.id)?.syncVersion ?: 0L
+        val nextVersion = maxOf(existingVersion, note.syncVersion) + 1L
         val updated = note.copy(
             updatedAt = now,
-            syncVersion = note.syncVersion + 1,
+            syncVersion = nextVersion,
             isDirty = true
         )
         val payloadJson = vaultJson.encodeToString(updated.toPayload())
         val enc = VaultCrypto.encryptString(payloadJson, key, aadNote(updated.id))
+        // Pre-populate cache so the immediate Room emission needs zero AES/JSON work for this note
+        decryptedNoteCache[updated.id] = CachedNoteEntry(
+            ciphertext = enc.ciphertextBase64,
+            iv = enc.ivBase64,
+            syncVersion = nextVersion,
+            isDirty = true,
+            note = updated
+        )
         noteDao.upsert(
             EncryptedNoteEntity(
                 id = updated.id,
                 ownerScope = state.ownerScope,
                 ciphertext = enc.ciphertextBase64,
                 iv = enc.ivBase64,
-                syncVersion = updated.syncVersion,
+                syncVersion = nextVersion,
                 isDeleted = false,
                 isDirty = true,
                 updatedAt = now
@@ -504,6 +616,9 @@ class VaultRepository(
     suspend fun deleteNotePermanently(note: Note) = withContext(Dispatchers.IO) {
         val state = _lockState.value as? VaultLockState.Unlocked ?: return@withContext
         val key = activeVaultKey ?: return@withContext
+        decryptedNoteCache.remove(note.id)
+
+        val existingVersion = noteDao.getById(note.id)?.syncVersion ?: note.syncVersion
         if (state.isDeviceOnly) {
             noteDao.hardDelete(note.id)
         } else {
@@ -515,22 +630,27 @@ class VaultRepository(
                     ownerScope = state.ownerScope,
                     ciphertext = tombstone.ciphertextBase64,
                     iv = tombstone.ivBase64,
-                    syncVersion = note.syncVersion + 1,
+                    syncVersion = maxOf(existingVersion, note.syncVersion) + 1L,
                     isDeleted = true,
                     isDirty = true,
                     updatedAt = now
                 )
             )
         }
+
+        // Remove unreferenced plaintext PDFs & images owned by this deleted note
+        deleteUnreferencedAttachments(note)
     }
 
     suspend fun saveFolder(folder: Folder): Folder = withContext(Dispatchers.IO) {
         val state = _lockState.value as? VaultLockState.Unlocked ?: error("Vault locked")
         val key = activeVaultKey ?: error("Key unavailable")
         val now = System.currentTimeMillis()
+        val existingVersion = folderDao.getById(folder.id)?.syncVersion ?: 0L
+        val nextVersion = maxOf(existingVersion, folder.syncVersion) + 1L
         val updated = folder.copy(
             updatedAt = now,
-            syncVersion = folder.syncVersion + 1,
+            syncVersion = nextVersion,
             isDirty = true
         )
         val payload = FolderPayload(
@@ -540,13 +660,20 @@ class VaultRepository(
             updatedAt = now
         )
         val enc = VaultCrypto.encryptString(vaultJson.encodeToString(payload), key, aadFolder(updated.id))
+        decryptedFolderCache[updated.id] = CachedFolderEntry(
+            ciphertext = enc.ciphertextBase64,
+            iv = enc.ivBase64,
+            syncVersion = nextVersion,
+            isDirty = true,
+            folder = updated
+        )
         folderDao.upsert(
             EncryptedFolderEntity(
                 id = updated.id,
                 ownerScope = state.ownerScope,
                 ciphertext = enc.ciphertextBase64,
                 iv = enc.ivBase64,
-                syncVersion = updated.syncVersion,
+                syncVersion = nextVersion,
                 isDeleted = false,
                 isDirty = true,
                 updatedAt = now
@@ -558,7 +685,9 @@ class VaultRepository(
     suspend fun deleteFolder(folder: Folder) = withContext(Dispatchers.IO) {
         val state = _lockState.value as? VaultLockState.Unlocked ?: return@withContext
         val key = activeVaultKey ?: return@withContext
+        decryptedFolderCache.remove(folder.id)
         val now = System.currentTimeMillis()
+        val existingVersion = folderDao.getById(folder.id)?.syncVersion ?: folder.syncVersion
         val tombstone = VaultCrypto.encryptString("{}", key, aadFolder(folder.id))
         folderDao.upsert(
             EncryptedFolderEntity(
@@ -566,7 +695,7 @@ class VaultRepository(
                 ownerScope = state.ownerScope,
                 ciphertext = tombstone.ciphertextBase64,
                 iv = tombstone.ivBase64,
-                syncVersion = folder.syncVersion + 1,
+                syncVersion = maxOf(existingVersion, folder.syncVersion) + 1L,
                 isDeleted = true,
                 isDirty = true,
                 updatedAt = now
@@ -574,27 +703,50 @@ class VaultRepository(
         )
     }
 
+    /**
+     * Single-flight encrypted sync: concurrent callers coalesce cleanly instead of spawning
+     * overlapping HTTP requests or racing `markSynced` against concurrent edits.
+     */
     suspend fun syncNow(): Result<Unit> = withContext(Dispatchers.IO) {
-        val state = _lockState.value as? VaultLockState.Unlocked
-            ?: return@withContext Result.failure(SyncException("Unlock your vault to sync."))
-        if (state.isDeviceOnly) {
+        if (!syncMutex.tryLock()) {
+            syncQueuedAgain.set(true)
             return@withContext Result.success(Unit)
         }
+        try {
+            var lastResult: Result<Unit> = Result.success(Unit)
+            do {
+                syncQueuedAgain.set(false)
+                lastResult = performSingleSyncPass()
+            } while (syncQueuedAgain.getAndSet(false) && lastResult.isSuccess)
+            lastResult
+        } finally {
+            syncMutex.unlock()
+        }
+    }
+
+    private suspend fun performSingleSyncPass(): Result<Unit> {
+        val state = _lockState.value as? VaultLockState.Unlocked
+            ?: return Result.failure(SyncException("Unlock your vault to sync."))
+        if (state.isDeviceOnly) {
+            return Result.success(Unit)
+        }
         val settings = settingsStore.current()
-        val meta = settings.accountMeta
-            ?: return@withContext Result.failure(SyncException("No cloud account connected."))
+        var meta = settings.accountMeta
+            ?: return Result.failure(SyncException("No cloud account connected."))
 
         _syncStatus.value = _syncStatus.value.copy(isSyncing = true, error = null)
-        try {
-            val dirtyNotes = noteDao.getDirtyByScope(state.ownerScope)
-            val dirtyFolders = folderDao.getDirtyByScope(state.ownerScope)
-
+        return try {
             val backend = activeSyncBackend()
-            val resp = backend.sync(
-                token = meta.sessionToken,
-                userId = meta.userId,
-                batch = SyncBatchRequest(
-                    since = settings.lastSyncTime,
+            var sinceCursor = settings.lastSyncTime
+            var pageGuard = 0
+
+            do {
+                pageGuard++
+                val dirtyNotes = noteDao.getDirtyByScope(state.ownerScope)
+                val dirtyFolders = folderDao.getDirtyByScope(state.ownerScope)
+
+                val batch = SyncBatchRequest(
+                    since = sinceCursor,
                     notes = dirtyNotes.map {
                         SyncEnvelopeDto(
                             id = it.id,
@@ -616,60 +768,89 @@ class VaultRepository(
                         )
                     }
                 )
-            )
 
-            if (dirtyNotes.isNotEmpty()) {
-                noteDao.markSynced(dirtyNotes.map { it.id })
-            }
-            if (dirtyFolders.isNotEmpty()) {
-                folderDao.markSynced(dirtyFolders.map { it.id })
-            }
+                val resp = try {
+                    backend.sync(token = meta.sessionToken, userId = meta.userId, batch = batch)
+                } catch (e: SyncException) {
+                    // Auto-refresh expired JWT (e.g. Supabase 1h access tokens) once on HTTP 401
+                    if (e.httpCode == 401 && meta.refreshToken.isNotBlank()) {
+                        val refreshed = backend.refreshSession(meta.refreshToken)
+                        if (refreshed != null) {
+                            settingsStore.updateSessionTokens(refreshed.first, refreshed.second)
+                            meta = meta.copy(sessionToken = refreshed.first, refreshToken = refreshed.second)
+                            backend.sync(token = meta.sessionToken, userId = meta.userId, batch = batch)
+                        } else {
+                            throw e
+                        }
+                    } else {
+                        throw e
+                    }
+                }
 
-            // Merge remote encrypted envelopes (last-write-wins by updatedAt)
-            val localNotesMap = noteDao.getAllByScope(state.ownerScope).associateBy { it.id }
-            val mergedNotes = resp.notes.mapNotNull { remote ->
-                val local = localNotesMap[remote.id]
-                if (local == null || remote.updatedAt >= local.updatedAt) {
-                    EncryptedNoteEntity(
-                        id = remote.id,
-                        ownerScope = state.ownerScope,
-                        ciphertext = remote.ciphertext,
-                        iv = remote.iv,
-                        syncVersion = remote.syncVersion,
-                        isDeleted = remote.isDeleted,
-                        isDirty = false,
-                        updatedAt = remote.updatedAt
-                    )
-                } else null
-            }
-            if (mergedNotes.isNotEmpty()) {
-                noteDao.upsertAll(mergedNotes)
-            }
+                // Only clear isDirty for rows whose syncVersion still matches what was actually uploaded
+                for (n in dirtyNotes) {
+                    noteDao.markSyncedIfVersion(n.id, n.syncVersion)
+                }
+                for (f in dirtyFolders) {
+                    folderDao.markSyncedIfVersion(f.id, f.syncVersion)
+                }
 
-            val localFoldersMap = folderDao.getAllByScope(state.ownerScope).associateBy { it.id }
-            val mergedFolders = resp.folders.mapNotNull { remote ->
-                val local = localFoldersMap[remote.id]
-                if (local == null || remote.updatedAt >= local.updatedAt) {
-                    EncryptedFolderEntity(
-                        id = remote.id,
-                        ownerScope = state.ownerScope,
-                        ciphertext = remote.ciphertext,
-                        iv = remote.iv,
-                        syncVersion = remote.syncVersion,
-                        isDeleted = remote.isDeleted,
-                        isDirty = false,
-                        updatedAt = remote.updatedAt
-                    )
-                } else null
-            }
-            if (mergedFolders.isNotEmpty()) {
-                folderDao.upsertAll(mergedFolders)
-            }
+                // Merge remote encrypted envelopes (last-write-wins by updatedAt, skip identical ciphertext)
+                if (resp.notes.isNotEmpty()) {
+                    val localNotesMap = noteDao.getAllByScope(state.ownerScope).associateBy { it.id }
+                    val mergedNotes = resp.notes.mapNotNull { remote ->
+                        val local = localNotesMap[remote.id]
+                        if (local != null && local.ciphertext == remote.ciphertext && local.iv == remote.iv && local.isDeleted == remote.isDeleted) {
+                            null
+                        } else if (local == null || remote.updatedAt >= local.updatedAt) {
+                            EncryptedNoteEntity(
+                                id = remote.id,
+                                ownerScope = state.ownerScope,
+                                ciphertext = remote.ciphertext,
+                                iv = remote.iv,
+                                syncVersion = remote.syncVersion,
+                                isDeleted = remote.isDeleted,
+                                isDirty = false,
+                                updatedAt = remote.updatedAt
+                            )
+                        } else null
+                    }
+                    if (mergedNotes.isNotEmpty()) {
+                        noteDao.upsertAll(mergedNotes)
+                    }
+                }
 
-            settingsStore.setLastSyncTime(resp.serverTime)
+                if (resp.folders.isNotEmpty()) {
+                    val localFoldersMap = folderDao.getAllByScope(state.ownerScope).associateBy { it.id }
+                    val mergedFolders = resp.folders.mapNotNull { remote ->
+                        val local = localFoldersMap[remote.id]
+                        if (local != null && local.ciphertext == remote.ciphertext && local.iv == remote.iv && local.isDeleted == remote.isDeleted) {
+                            null
+                        } else if (local == null || remote.updatedAt >= local.updatedAt) {
+                            EncryptedFolderEntity(
+                                id = remote.id,
+                                ownerScope = state.ownerScope,
+                                ciphertext = remote.ciphertext,
+                                iv = remote.iv,
+                                syncVersion = remote.syncVersion,
+                                isDeleted = remote.isDeleted,
+                                isDirty = false,
+                                updatedAt = remote.updatedAt
+                            )
+                        } else null
+                    }
+                    if (mergedFolders.isNotEmpty()) {
+                        folderDao.upsertAll(mergedFolders)
+                    }
+                }
+
+                sinceCursor = resp.serverTime
+                settingsStore.setLastSyncTime(resp.serverTime)
+            } while (resp.hasMore && pageGuard < 20)
+
             _syncStatus.value = SyncStatus(
                 isSyncing = false,
-                lastSyncedAt = resp.serverTime,
+                lastSyncedAt = sinceCursor,
                 error = null
             )
             Result.success(Unit)
@@ -682,15 +863,42 @@ class VaultRepository(
         }
     }
 
-    private fun decryptNoteEntity(entity: EncryptedNoteEntity, key: ByteArray): Note? =
-        runCatching {
+    private fun decryptNoteEntityCached(entity: EncryptedNoteEntity, key: ByteArray): Note? {
+        val cached = decryptedNoteCache[entity.id]
+        if (cached != null &&
+            cached.ciphertext == entity.ciphertext &&
+            cached.iv == entity.iv &&
+            cached.syncVersion == entity.syncVersion &&
+            cached.isDirty == entity.isDirty
+        ) {
+            return cached.note
+        }
+        val decrypted = runCatching {
             val json = VaultCrypto.decryptString(entity.ciphertext, entity.iv, key, aadNote(entity.id))
             val payload = vaultJson.decodeFromString<NoteContentPayload>(json)
             Note.fromPayload(entity.id, payload, entity.syncVersion, entity.isDirty)
-        }.getOrNull()
+        }.getOrNull() ?: return null
+        decryptedNoteCache[entity.id] = CachedNoteEntry(
+            ciphertext = entity.ciphertext,
+            iv = entity.iv,
+            syncVersion = entity.syncVersion,
+            isDirty = entity.isDirty,
+            note = decrypted
+        )
+        return decrypted
+    }
 
-    private fun decryptFolderEntity(entity: EncryptedFolderEntity, key: ByteArray): Folder? =
-        runCatching {
+    private fun decryptFolderEntityCached(entity: EncryptedFolderEntity, key: ByteArray): Folder? {
+        val cached = decryptedFolderCache[entity.id]
+        if (cached != null &&
+            cached.ciphertext == entity.ciphertext &&
+            cached.iv == entity.iv &&
+            cached.syncVersion == entity.syncVersion &&
+            cached.isDirty == entity.isDirty
+        ) {
+            return cached.folder
+        }
+        val decrypted = runCatching {
             val json = VaultCrypto.decryptString(entity.ciphertext, entity.iv, key, aadFolder(entity.id))
             val payload = vaultJson.decodeFromString<FolderPayload>(json)
             Folder(
@@ -702,12 +910,89 @@ class VaultRepository(
                 syncVersion = entity.syncVersion,
                 isDirty = entity.isDirty
             )
-        }.getOrNull()
+        }.getOrNull() ?: return null
+        decryptedFolderCache[entity.id] = CachedFolderEntry(
+            ciphertext = entity.ciphertext,
+            iv = entity.iv,
+            syncVersion = entity.syncVersion,
+            isDirty = entity.isDirty,
+            folder = decrypted
+        )
+        return decrypted
+    }
+
+    private fun deleteUnreferencedAttachments(deletedNote: Note) {
+        val candidatePaths = buildSet {
+            deletedNote.pdfLocalPath?.takeIf { it.isNotBlank() }?.let(::add)
+            deletedNote.blocks.filterIsInstance<NoteBlock.Image>()
+                .mapNotNull { it.localPath.takeIf(String::isNotBlank) }
+                .forEach(::add)
+        }
+        if (candidatePaths.isEmpty()) return
+
+        val stillReferenced = buildSet {
+            for (entry in decryptedNoteCache.values) {
+                val other = entry.note
+                if (other.id == deletedNote.id) continue
+                other.pdfLocalPath?.takeIf { it.isNotBlank() }?.let(::add)
+                other.blocks.filterIsInstance<NoteBlock.Image>()
+                    .mapNotNull { it.localPath.takeIf(String::isNotBlank) }
+                    .forEach(::add)
+            }
+        }
+
+        val allowedDirs = listOf(
+            File(appContext.filesDir, "documents").canonicalFile,
+            File(appContext.filesDir, "images").canonicalFile,
+            File(appContext.filesDir, "web_images").canonicalFile
+        )
+
+        for (rawPath in candidatePaths) {
+            if (rawPath in stillReferenced) continue
+            runCatching {
+                val file = File(rawPath).canonicalFile
+                if (allowedDirs.any { dir -> file.path.startsWith(dir.path + File.separator) }) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    private fun purgeAllPlaintextMediaDirs() {
+        val dirs = listOf(
+            File(appContext.filesDir, "documents"),
+            File(appContext.filesDir, "images"),
+            File(appContext.filesDir, "web_images"),
+            File(appContext.cacheDir, "exports")
+        )
+        for (dir in dirs) {
+            runCatching {
+                if (dir.exists()) {
+                    dir.listFiles()?.forEach { it.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    private fun pruneStaleExports() {
+        runCatching {
+            val exportDir = File(appContext.cacheDir, "exports")
+            if (!exportDir.exists()) return
+            val cutoff = System.currentTimeMillis() - EXPORT_CACHE_TTL_MS
+            exportDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.lastModified() < cutoff) {
+                    f.delete()
+                }
+            }
+        }
+    }
 
     private fun aadNote(noteId: String) = "betternotes:note:$noteId"
     private fun aadFolder(folderId: String) = "betternotes:folder:$folderId"
 
     companion object {
         const val LOCAL_SCOPE = "local"
+        private const val AUTO_LOCK_TIMEOUT_MS = 60_000L
+        private const val EXPORT_CACHE_TTL_MS = 60 * 60 * 1000L
     }
 }

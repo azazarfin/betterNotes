@@ -89,6 +89,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -148,11 +149,15 @@ import com.betternotes.app.ui.components.SourceTypePill
 import com.betternotes.app.ui.components.annotationIcon
 import com.betternotes.app.ui.theme.EditorialTheme
 import com.betternotes.app.ui.theme.NewsreaderFontFamily
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
+
+private val INLINE_ITALIC_REGEX = Regex("""\*[^\s*](?:[^*\n]*?[^\s*])?\*""")
 
 private fun TextStyle.scaled(factor: Float): TextStyle =
     copy(fontSize = fontSize * factor, lineHeight = lineHeight * factor)
@@ -196,8 +201,10 @@ fun NoteEditorScreen(
     var activeDownloadJob by remember(note.id) { mutableStateOf<Job?>(null) }
     var undoSnapshot by remember { mutableStateOf<Note?>(null) }
     var hasPendingChanges by remember { mutableStateOf(false) }
+    // Local live reading settings for zero-disk-write 60-120fps slider dragging; persisted on finish
+    var liveReadingSettings by remember(readingSettings) { mutableStateOf(readingSettings) }
 
-    val textScale = readingSettings.textScale
+    val textScale = liveReadingSettings.textScale
 
     val latestDraft by rememberUpdatedState(draft)
     val latestDirty by rememberUpdatedState(hasPendingChanges)
@@ -235,11 +242,13 @@ fun NoteEditorScreen(
     // without cancelling in-flight downloads as individual images finish and update draft.
     LaunchedEffect(draft.id, draft.webImageMode, draft.webImageCount) {
         if (draft.webImageMode != NoteWebImageMode.SHOW) return@LaunchedEffect
-        val toDownload = draft.blocks.filterIsInstance<NoteBlock.Image>().filter { img ->
-            img.isWebImage &&
-                (img.localPath.isBlank() || !File(img.localPath).exists()) &&
-                img.id !in loadingImageIds &&
-                !failedImageErrors.containsKey(img.id)
+        val toDownload = withContext(Dispatchers.IO) {
+            draft.blocks.filterIsInstance<NoteBlock.Image>().filter { img ->
+                img.isWebImage &&
+                    (img.localPath.isBlank() || !File(img.localPath).exists()) &&
+                    img.id !in loadingImageIds &&
+                    !failedImageErrors.containsKey(img.id)
+            }
         }
         if (toDownload.isEmpty()) return@LaunchedEffect
         val ids = toDownload.map { it.id }.toSet()
@@ -557,7 +566,7 @@ fun NoteEditorScreen(
         }
     }
 
-    val canvasColor = colors.readingCanvasFor(draft.colorLabel, readingSettings.warmth)
+    val canvasColor = colors.readingCanvasFor(draft.colorLabel, liveReadingSettings.warmth)
 
     Box(
         modifier = Modifier
@@ -566,8 +575,8 @@ fun NoteEditorScreen(
     ) {
         // Subtle tactile cotton-paper grain overlay strictly on the note reading page
         PaperTextureOverlay(
-            enabled = readingSettings.textureEnabled,
-            intensity = readingSettings.textureIntensity,
+            enabled = liveReadingSettings.textureEnabled,
+            intensity = liveReadingSettings.textureIntensity,
             isDark = colors.isDark,
             modifier = Modifier.fillMaxSize()
         )
@@ -629,7 +638,7 @@ fun NoteEditorScreen(
                         fontFamily = NewsreaderFontFamily,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 18.sp,
-                        color = if (showReadingSheet || !readingSettings.isDefault) colors.accent else colors.inkSecondary
+                        color = if (showReadingSheet || !liveReadingSettings.isDefault) colors.accent else colors.inkSecondary
                     )
                 }
 
@@ -885,6 +894,13 @@ fun NoteEditorScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
+            // Filter out hidden/pending web image blocks so hidden images leave zero blank gaps
+            val visibleEntries = remember(draft.blocks, draft.webImageMode) {
+                draft.blocks.withIndex().filter { (_, blk) ->
+                    !(blk is NoteBlock.Image && blk.isWebImage && draft.webImageMode != NoteWebImageMode.SHOW)
+                }
+            }
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1110,11 +1126,6 @@ fun NoteEditorScreen(
                             }
                         }
                     }
-                }
-
-                // Filter out hidden/pending web image blocks so hidden images leave zero blank gaps
-                val visibleEntries = draft.blocks.withIndex().filter { (_, blk) ->
-                    !(blk is NoteBlock.Image && blk.isWebImage && draft.webImageMode != NoteWebImageMode.SHOW)
                 }
 
                 // Rich Native Blocks with editorial block-aware vertical rhythm:
@@ -1636,8 +1647,13 @@ fun NoteEditorScreen(
                         }
 
                         is NoteBlock.Image -> {
-                            val localFile = block.localPath.takeIf { it.isNotBlank() }?.let(::File)
-                            val hasLocalFile = localFile != null && localFile.exists()
+                            val localFile = remember(block.localPath) {
+                                block.localPath.takeIf { it.isNotBlank() }?.let(::File)
+                            }
+                            val hasLocalFile by produceState(initialValue = false, key1 = block.localPath) {
+                                value = if (localFile == null) false
+                                else withContext(Dispatchers.IO) { localFile.exists() }
+                            }
                             val isLoadingImg = loadingImageIds.contains(block.id)
                             val imgError = failedImageErrors[block.id]
 
@@ -1955,9 +1971,18 @@ fun NoteEditorScreen(
 
     if (showReadingSheet) {
         ReadingSettingsSheet(
-            settings = readingSettings,
-            onUpdate = onUpdateReadingSettings,
-            onDismiss = { showReadingSheet = false }
+            settings = liveReadingSettings,
+            onPreview = { liveReadingSettings = it },
+            onCommit = {
+                liveReadingSettings = it
+                onUpdateReadingSettings(it)
+            },
+            onDismiss = {
+                if (liveReadingSettings != readingSettings) {
+                    onUpdateReadingSettings(liveReadingSettings)
+                }
+                showReadingSheet = false
+            }
         )
     }
 
@@ -1975,15 +2000,22 @@ fun NoteEditorScreen(
     }
 
     previewImageBlock?.let { imgBlock ->
-        val imgFile = imgBlock.localPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
-        if (imgFile != null) {
-            ImagePreviewDialog(
-                imageFile = imgFile,
-                caption = imgBlock.caption,
-                onDismiss = { previewImageBlock = null }
-            )
-        } else {
-            previewImageBlock = null
+        val imgFile = remember(imgBlock.localPath) {
+            imgBlock.localPath.takeIf { it.isNotBlank() }?.let(::File)
+        }
+        val exists by produceState<Boolean?>(initialValue = null, key1 = imgBlock.localPath) {
+            value = if (imgFile == null) false else withContext(Dispatchers.IO) { imgFile.exists() }
+        }
+        when (exists) {
+            true -> if (imgFile != null) {
+                ImagePreviewDialog(
+                    imageFile = imgFile,
+                    caption = imgBlock.caption,
+                    onDismiss = { previewImageBlock = null }
+                )
+            }
+            false -> previewImageBlock = null
+            null -> {}
         }
     }
     } // closes outer paper-texture Box
@@ -2184,7 +2216,8 @@ private fun ImagePreviewDialog(
 @Composable
 private fun ReadingSettingsSheet(
     settings: ReadingSettings,
-    onUpdate: (ReadingSettings) -> Unit,
+    onPreview: (ReadingSettings) -> Unit,
+    onCommit: (ReadingSettings) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = EditorialTheme.colors
@@ -2223,7 +2256,7 @@ private fun ReadingSettingsSheet(
                     )
                 }
                 if (!settings.isDefault) {
-                    TextButton(onClick = { onUpdate(ReadingSettings()) }) {
+                    TextButton(onClick = { onCommit(ReadingSettings()) }) {
                         Text(
                             text = "Reset",
                             style = MaterialTheme.typography.labelLarge,
@@ -2265,7 +2298,7 @@ private fun ReadingSettingsSheet(
                 ) {
                     Surface(
                         onClick = {
-                            onUpdate(settings.copy(textScale = (settings.textScale - 0.05f).coerceAtLeast(0.85f)))
+                            onCommit(settings.copy(textScale = (settings.textScale - 0.05f).coerceAtLeast(0.85f)))
                         },
                         shape = RoundedCornerShape(10.dp),
                         color = colors.paperSurfaceVariant,
@@ -2283,7 +2316,8 @@ private fun ReadingSettingsSheet(
 
                     Slider(
                         value = settings.textScale,
-                        onValueChange = { onUpdate(settings.copy(textScale = it)) },
+                        onValueChange = { onPreview(settings.copy(textScale = it)) },
+                        onValueChangeFinished = { onCommit(settings) },
                         valueRange = 0.85f..1.40f,
                         colors = SliderDefaults.colors(
                             thumbColor = colors.accent,
@@ -2295,7 +2329,7 @@ private fun ReadingSettingsSheet(
 
                     Surface(
                         onClick = {
-                            onUpdate(settings.copy(textScale = (settings.textScale + 0.05f).coerceAtMost(1.40f)))
+                            onCommit(settings.copy(textScale = (settings.textScale + 0.05f).coerceAtMost(1.40f)))
                         },
                         shape = RoundedCornerShape(10.dp),
                         color = colors.paperSurfaceVariant,
@@ -2358,7 +2392,7 @@ private fun ReadingSettingsSheet(
                     presets.forEach { (label, targetWarmth, previewColor) ->
                         val isClose = kotlin.math.abs(settings.warmth - targetWarmth) < 0.14f
                         Surface(
-                            onClick = { onUpdate(settings.copy(warmth = targetWarmth)) },
+                            onClick = { onCommit(settings.copy(warmth = targetWarmth)) },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             color = previewColor,
@@ -2386,7 +2420,8 @@ private fun ReadingSettingsSheet(
 
                 Slider(
                     value = settings.warmth,
-                    onValueChange = { onUpdate(settings.copy(warmth = it)) },
+                    onValueChange = { onPreview(settings.copy(warmth = it)) },
+                    onValueChangeFinished = { onCommit(settings) },
                     valueRange = 0f..1f,
                     colors = SliderDefaults.colors(
                         thumbColor = colors.accent,
@@ -2425,7 +2460,7 @@ private fun ReadingSettingsSheet(
                     Switch(
                         checked = settings.textureEnabled,
                         onCheckedChange = { enabled ->
-                            onUpdate(settings.copy(textureEnabled = enabled))
+                            onCommit(settings.copy(textureEnabled = enabled))
                         },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = colors.onAccent,
@@ -2447,7 +2482,8 @@ private fun ReadingSettingsSheet(
                         )
                         Slider(
                             value = settings.textureIntensity,
-                            onValueChange = { onUpdate(settings.copy(textureIntensity = it)) },
+                            onValueChange = { onPreview(settings.copy(textureIntensity = it)) },
+                            onValueChangeFinished = { onCommit(settings) },
                             valueRange = 0.15f..1.0f,
                             colors = SliderDefaults.colors(
                                 thumbColor = colors.accent,
@@ -2550,7 +2586,7 @@ private fun EditableRichBlock(
     val hasRichSyntax = remember(text) {
         text.contains("**") || text.contains("__") || text.contains("~~") || text.contains("==") ||
             text.contains("`") || text.contains("$") || text.contains("\\(") || text.contains("](") ||
-            Regex("""\*[^\s*](?:[^*\n]*?[^\s*])?\*""").containsMatchIn(text)
+            INLINE_ITALIC_REGEX.containsMatchIn(text)
     }
 
     LaunchedEffect(isFocused) {
@@ -2560,9 +2596,12 @@ private fun EditableRichBlock(
     }
 
     if (!isFocused && hasRichSyntax && text.isNotBlank()) {
-        // Show crisp magazine-rendered inline formatting when reading, 1-tap anywhere to edit!
+        // Memoized magazine-rendered inline formatting when reading, 1-tap anywhere to edit!
+        val formattedText = remember(text, colors, textStyle.color) {
+            RichInlineTextFormatter.format(text, colors, textStyle.color)
+        }
         Text(
-            text = RichInlineTextFormatter.format(text, colors, textStyle.color),
+            text = formattedText,
             style = textStyle,
             modifier = modifier
                 .fillMaxWidth()

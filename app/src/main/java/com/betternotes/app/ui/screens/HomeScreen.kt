@@ -69,6 +69,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -91,7 +92,10 @@ import com.betternotes.app.ui.components.EditorialPrimaryButton
 import com.betternotes.app.ui.components.EditorialSecondaryButton
 import com.betternotes.app.ui.components.SourceTypePill
 import com.betternotes.app.ui.theme.EditorialTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -161,8 +165,8 @@ fun HomeScreen(
     val activeNotes = remember(notes) { notes.filter { !it.isTrashed } }
     val trashedNotes = remember(notes) { notes.filter { it.isTrashed } }
 
-    val filteredNotes = remember(notes, searchQuery, selectedFilter, selectedFolderId) {
-        val base = when {
+    val baseFilteredNotes = remember(activeNotes, trashedNotes, selectedFilter, selectedFolderId) {
+        when {
             selectedFilter == FeedFilter.TRASH -> trashedNotes
             selectedFolderId != null -> activeNotes.filter { it.folderId == selectedFolderId }
             selectedFilter == FeedFilter.PINNED -> activeNotes.filter { it.isPinned }
@@ -172,8 +176,22 @@ fun HomeScreen(
             }
             else -> activeNotes
         }
+    }
+
+    val filteredNotes by produceState(
+        initialValue = baseFilteredNotes,
+        key1 = baseFilteredNotes,
+        key2 = searchQuery
+    ) {
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) base else base.filter { it.searchableText().lowercase().contains(q) }
+        if (q.isEmpty()) {
+            value = baseFilteredNotes
+        } else {
+            delay(160)
+            value = withContext(Dispatchers.Default) {
+                baseFilteredNotes.filter { it.searchableText().lowercase().contains(q) }
+            }
+        }
     }
 
     Scaffold(

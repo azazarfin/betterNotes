@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.text.Spanned
 import androidx.core.text.HtmlCompat
+import androidx.core.text.toHtml
 
 data class ExtractedClipboard(
     val plainText: String,
@@ -36,7 +37,7 @@ object ClipboardRichTextExtractor {
             val spans = rawCharSeq.getSpans(0, rawCharSeq.length, Any::class.java)
             if (spans.isNotEmpty()) {
                 val converted = runCatching {
-                    HtmlCompat.toHtml(rawCharSeq, HtmlCompat.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
+                    rawCharSeq.toHtml(HtmlCompat.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL)
                 }.getOrNull()
                 if (!converted.isNullOrBlank()) {
                     html = converted

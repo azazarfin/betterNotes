@@ -2,13 +2,14 @@ package com.betternotes.app.domain.io
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import androidx.core.content.FileProvider
+import androidx.core.graphics.toColorInt
 import com.betternotes.app.domain.model.AnnotationKind
 import com.betternotes.app.domain.model.Note
 import com.betternotes.app.domain.model.NoteBlock
@@ -23,6 +24,34 @@ import java.io.File
  * Cleanly exports BetterNotes notes to a warm editorial typeset PDF or clean readable text.
  */
 object NoteExporter {
+
+    private val COLOR_BG = "#F6EFE2".toColorInt()
+    private val COLOR_INK_DARK = "#1C1917".toColorInt()
+    private val COLOR_INK_BODY = "#292524".toColorInt()
+    private val COLOR_ACCENT = "#B45309".toColorInt()
+    private val COLOR_RULE_TITLE = "#E4DCCE".toColorInt()
+    private val COLOR_STROKE = "#D6CFC2".toColorInt()
+    private val COLOR_CODE_BG = "#F2ECE1".toColorInt()
+    private val COLOR_ANN_NOTE = "#EAF4EE".toColorInt()
+    private val COLOR_ANN_IMPORTANT = "#FEF2E4".toColorInt()
+    private val COLOR_ANN_QUESTION = "#ECF3FB".toColorInt()
+    private val COLOR_ANN_TIP = "#F2F5E8".toColorInt()
+    private val COLOR_ANN_QUOTE = "#F7EEF2".toColorInt()
+
+    private val RX_BOLD_ITALIC = Regex("\\*\\*\\*(.*?)\\*\\*\\*")
+    private val RX_BOLD = Regex("\\*\\*(.*?)\\*\\*")
+    private val RX_BOLD_UNDER = Regex("__(.*?)__")
+    private val RX_STRIKE = Regex("~~(.*?)~~")
+    private val RX_HIGHLIGHT = Regex("==(.*?)==")
+    private val RX_ITALIC = Regex("\\*([^\\s*](?:[^*\n]*?[^\\s*])?)\\*")
+    private val RX_INLINE_CODE = Regex("`([^`]+)`")
+    private val RX_LINK = Regex("\\[([^]]+)]\\([^)]+\\)")
+    private val RX_PAREN_MATH = Regex("\\\\\\((.+?)\\\\\\)")
+    private val RX_DOLLAR_MATH = Regex("\\$([^\\s$\\n](?:[^$\\n]*?[^\\s$\\n])?)\\$")
+    private val RX_CURRENCY_GUARD = Regex("^\\d[\\d,.]*\\s+[a-zA-Z]")
+    private val RX_SAFE_FILENAME = Regex("[^a-zA-Z0-9 _-]")
+
+    private const val PDF_IMAGE_MAX_EDGE_PX = 1200
 
     fun toReadableText(note: Note): String = buildString {
         if (note.title.isNotBlank()) {
@@ -69,233 +98,260 @@ object NoteExporter {
         val contentWidth = pageWidth - marginX * 2f
 
         val pdf = PdfDocument()
-        var pageNum = 1
-        var currentPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
-        var canvas = currentPage.canvas
-        var y = 60f
+        try {
+            var pageNum = 1
+            var currentPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+            var canvas = currentPage.canvas
+            var y = 60f
 
-        fun fillWarmPageBg() {
-            val bgPaint = Paint().apply { color = Color.parseColor("#F6EFE2") }
-            canvas.drawRect(0f, 0f, pageWidth.toFloat(), pageHeight.toFloat(), bgPaint)
-        }
-        fillWarmPageBg()
-
-        fun ensureSpace(neededHeight: Float) {
-            if (y + neededHeight > pageHeight - 54f) {
-                pdf.finishPage(currentPage)
-                pageNum++
-                currentPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
-                canvas = currentPage.canvas
-                fillWarmPageBg()
-                y = 56f
+            val bgPaint = Paint().apply { color = COLOR_BG }
+            fun fillWarmPageBg() {
+                canvas.drawRect(0f, 0f, pageWidth.toFloat(), pageHeight.toFloat(), bgPaint)
             }
-        }
+            fillWarmPageBg()
 
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1C1917")
-            textSize = 22f
-            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-        }
-        val headingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1C1917")
-            textSize = 15.5f
-            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-        }
-        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#292524")
-            textSize = 11.5f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        }
-        val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1C1917")
-            textSize = 9.8f
-            typeface = Typeface.MONOSPACE
-        }
-        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#B45309")
-            textSize = 10f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        }
-
-        fun drawWrapped(text: String, paint: Paint, x: Float, maxW: Float, lineHeight: Float) {
-            val lines = wrapLines(text, paint, maxW)
-            for (line in lines) {
-                ensureSpace(lineHeight + 4f)
-                canvas.drawText(line, x, y, paint)
-                y += lineHeight
+            fun ensureSpace(neededHeight: Float) {
+                if (y + neededHeight > pageHeight - 54f) {
+                    pdf.finishPage(currentPage)
+                    pageNum++
+                    currentPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+                    canvas = currentPage.canvas
+                    fillWarmPageBg()
+                    y = 56f
+                }
             }
-        }
 
-        // Title
-        if (note.title.isNotBlank()) {
-            drawWrapped(note.title, titlePaint, marginX, contentWidth, 28f)
-            y += 6f
-            val rulePaint = Paint().apply {
-                color = Color.parseColor("#E4DCCE")
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = COLOR_INK_DARK
+                textSize = 22f
+                typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            }
+            val headingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = COLOR_INK_DARK
+                textSize = 15.5f
+                typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            }
+            val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = COLOR_INK_BODY
+                textSize = 11.5f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            }
+            val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = COLOR_INK_DARK
+                textSize = 9.8f
+                typeface = Typeface.MONOSPACE
+            }
+            val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = COLOR_ACCENT
+                textSize = 10f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            }
+            val titleRulePaint = Paint().apply {
+                color = COLOR_RULE_TITLE
                 strokeWidth = 1f
             }
-            canvas.drawLine(marginX, y, pageWidth - marginX, y, rulePaint)
-            y += 20f
-        }
-
-        if (note.sourceType == NoteSourceType.PDF) {
-            drawWrapped("Annotations for ${note.sourceFileName ?: note.title}", headingPaint, marginX, contentWidth, 22f)
-            y += 8f
-            note.pdfAnnotations.sortedBy { it.pageIndex }.forEach { ann ->
-                drawWrapped("Page ${ann.pageIndex + 1} · ${ann.kind.displayName}", labelPaint, marginX, contentWidth, 16f)
-                drawWrapped(ann.text, bodyPaint, marginX, contentWidth, 17f)
-                y += 10f
+            val strokePaint = Paint().apply {
+                color = COLOR_STROKE
+                style = Paint.Style.STROKE
+                strokeWidth = 1f
             }
-        } else {
-            for (block in note.blocks) {
-                when (block) {
-                    is NoteBlock.Heading -> {
-                        y += 6f
-                        headingPaint.textSize = when (block.level) {
-                            1 -> 16.5f
-                            2 -> 14.5f
-                            else -> 13f
+            val codeBgPaint = Paint().apply { color = COLOR_CODE_BG }
+            val dividerPaint = Paint().apply {
+                color = COLOR_STROKE
+                strokeWidth = 1f
+            }
+
+            fun drawWrapped(text: String, paint: Paint, x: Float, maxW: Float, lineHeight: Float) {
+                val lines = wrapLines(text, paint, maxW)
+                for (line in lines) {
+                    ensureSpace(lineHeight + 4f)
+                    canvas.drawText(line, x, y, paint)
+                    y += lineHeight
+                }
+            }
+
+            if (note.title.isNotBlank()) {
+                drawWrapped(note.title, titlePaint, marginX, contentWidth, 28f)
+                y += 6f
+                canvas.drawLine(marginX, y, pageWidth - marginX, y, titleRulePaint)
+                y += 20f
+            }
+
+            if (note.sourceType == NoteSourceType.PDF) {
+                drawWrapped("Annotations for ${note.sourceFileName ?: note.title}", headingPaint, marginX, contentWidth, 22f)
+                y += 8f
+                note.pdfAnnotations.sortedBy { it.pageIndex }.forEach { ann ->
+                    drawWrapped("Page ${ann.pageIndex + 1} · ${ann.kind.displayName}", labelPaint, marginX, contentWidth, 16f)
+                    drawWrapped(ann.text, bodyPaint, marginX, contentWidth, 17f)
+                    y += 10f
+                }
+            } else {
+                for (block in note.blocks) {
+                    when (block) {
+                        is NoteBlock.Heading -> {
+                            y += 6f
+                            headingPaint.textSize = when (block.level) {
+                                1 -> 16.5f
+                                2 -> 14.5f
+                                else -> 13f
+                            }
+                            drawWrapped(block.text, headingPaint, marginX, contentWidth, 22f)
+                            y += 4f
                         }
-                        drawWrapped(block.text, headingPaint, marginX, contentWidth, 22f)
-                        y += 4f
-                    }
-                    is NoteBlock.Paragraph -> {
-                        if (block.text.isNotBlank()) {
-                            drawWrapped(cleanInline(block.text), bodyPaint, marginX, contentWidth, 17f)
+                        is NoteBlock.Paragraph -> {
+                            if (block.text.isNotBlank()) {
+                                drawWrapped(cleanInline(block.text), bodyPaint, marginX, contentWidth, 17f)
+                                y += 8f
+                            }
+                        }
+                        is NoteBlock.BulletItem -> {
+                            val indentPx = block.indent * 14f
+                            drawWrapped("•  ${cleanInline(block.text)}", bodyPaint, marginX + indentPx, contentWidth - indentPx, 17f)
+                            y += 4f
+                        }
+                        is NoteBlock.NumberedItem -> {
+                            val indentPx = block.indent * 14f
+                            drawWrapped("${block.number}.  ${cleanInline(block.text)}", bodyPaint, marginX + indentPx, contentWidth - indentPx, 17f)
+                            y += 4f
+                        }
+                        is NoteBlock.ChecklistItem -> {
+                            val mark = if (block.checked) "☑" else "☐"
+                            drawWrapped("$mark  ${cleanInline(block.text)}", bodyPaint, marginX, contentWidth, 17f)
+                            y += 4f
+                        }
+                        is NoteBlock.Annotation -> {
+                            val lines = wrapLines(cleanInline(block.text), bodyPaint, contentWidth - 28f)
+                            val boxHeight = 30f + lines.size * 17f
+                            ensureSpace(boxHeight + 12f)
+                            val fillPaint = Paint().apply {
+                                color = when (block.kind) {
+                                    AnnotationKind.NOTE -> COLOR_ANN_NOTE
+                                    AnnotationKind.IMPORTANT -> COLOR_ANN_IMPORTANT
+                                    AnnotationKind.QUESTION -> COLOR_ANN_QUESTION
+                                    AnnotationKind.TIP -> COLOR_ANN_TIP
+                                    AnnotationKind.QUOTE -> COLOR_ANN_QUOTE
+                                }
+                            }
+                            val rect = RectF(marginX, y - 10f, pageWidth - marginX, y - 10f + boxHeight)
+                            canvas.drawRoundRect(rect, 8f, 8f, fillPaint)
+                            canvas.drawRoundRect(rect, 8f, 8f, strokePaint)
+                            canvas.drawText(block.kind.displayName.uppercase(), marginX + 14f, y + 6f, labelPaint)
+                            var innerY = y + 23f
+                            for (l in lines) {
+                                canvas.drawText(l, marginX + 14f, innerY, bodyPaint)
+                                innerY += 17f
+                            }
+                            y += boxHeight + 6f
+                        }
+                        is NoteBlock.Code -> {
+                            val codeLines = block.code.lines().flatMap { wrapLines(it, codePaint, contentWidth - 24f) }
+                            val boxH = 26f + codeLines.size * 14f
+                            ensureSpace(boxH.coerceAtMost(pageHeight - 120f))
+                            val rect = RectF(marginX, y - 10f, pageWidth - marginX, (y - 10f + boxH).coerceAtMost(pageHeight - 40f))
+                            canvas.drawRoundRect(rect, 8f, 8f, codeBgPaint)
+                            canvas.drawText(block.language.ifBlank { "Snippet" }, marginX + 12f, y + 4f, labelPaint)
+                            y += 18f
+                            for (cl in codeLines) {
+                                ensureSpace(15f)
+                                canvas.drawText(cl, marginX + 12f, y, codePaint)
+                                y += 14f
+                            }
+                            y += 12f
+                        }
+                        is NoteBlock.MathFormula -> {
+                            val readable = LatexMathFormatter.toReadableInline(block.latex)
+                            drawWrapped(readable, headingPaint, marginX + 16f, contentWidth - 32f, 22f)
                             y += 8f
                         }
-                    }
-                    is NoteBlock.BulletItem -> {
-                        val indentPx = block.indent * 14f
-                        drawWrapped("•  ${cleanInline(block.text)}", bodyPaint, marginX + indentPx, contentWidth - indentPx, 17f)
-                        y += 4f
-                    }
-                    is NoteBlock.NumberedItem -> {
-                        val indentPx = block.indent * 14f
-                        drawWrapped("${block.number}.  ${cleanInline(block.text)}", bodyPaint, marginX + indentPx, contentWidth - indentPx, 17f)
-                        y += 4f
-                    }
-                    is NoteBlock.ChecklistItem -> {
-                        val mark = if (block.checked) "☑" else "☐"
-                        drawWrapped("$mark  ${cleanInline(block.text)}", bodyPaint, marginX, contentWidth, 17f)
-                        y += 4f
-                    }
-                    is NoteBlock.Annotation -> {
-                        val lines = wrapLines(cleanInline(block.text), bodyPaint, contentWidth - 28f)
-                        val boxHeight = 30f + lines.size * 17f
-                        ensureSpace(boxHeight + 12f)
-                        val bgHex = when (block.kind) {
-                            AnnotationKind.NOTE -> "#EAF4EE"
-                            AnnotationKind.IMPORTANT -> "#FEF2E4"
-                            AnnotationKind.QUESTION -> "#ECF3FB"
-                            AnnotationKind.TIP -> "#F2F5E8"
-                            AnnotationKind.QUOTE -> "#F7EEF2"
+                        is NoteBlock.Table -> {
+                            val headerLine = block.headers.joinToString("   |   ") { cleanInline(it) }
+                            drawWrapped(headerLine, labelPaint, marginX, contentWidth, 16f)
+                            block.rows.forEach { row ->
+                                drawWrapped(row.joinToString("   |   ") { cleanInline(it) }, bodyPaint, marginX, contentWidth, 16f)
+                            }
+                            y += 10f
                         }
-                        val fillPaint = Paint().apply { color = Color.parseColor(bgHex) }
-                        val strokePaint = Paint().apply {
-                            color = Color.parseColor("#D6CFC2")
-                            style = Paint.Style.STROKE
-                            strokeWidth = 1f
+                        is NoteBlock.Divider -> {
+                            ensureSpace(16f)
+                            canvas.drawLine(marginX, y, pageWidth - marginX, y, dividerPaint)
+                            y += 16f
                         }
-                        val rect = RectF(marginX, y - 10f, pageWidth - marginX, y - 10f + boxHeight)
-                        canvas.drawRoundRect(rect, 8f, 8f, fillPaint)
-                        canvas.drawRoundRect(rect, 8f, 8f, strokePaint)
-                        canvas.drawText(block.kind.displayName.uppercase(), marginX + 14f, y + 6f, labelPaint)
-                        var innerY = y + 23f
-                        for (l in lines) {
-                            canvas.drawText(l, marginX + 14f, innerY, bodyPaint)
-                            innerY += 17f
-                        }
-                        y += boxHeight + 6f
-                    }
-                    is NoteBlock.Code -> {
-                        val codeLines = block.code.lines().flatMap { wrapLines(it, codePaint, contentWidth - 24f) }
-                        val boxH = 26f + codeLines.size * 14f
-                        ensureSpace(boxH.coerceAtMost(pageHeight - 120f))
-                        val bg = Paint().apply { color = Color.parseColor("#F2ECE1") }
-                        val rect = RectF(marginX, y - 10f, pageWidth - marginX, (y - 10f + boxH).coerceAtMost(pageHeight - 40f))
-                        canvas.drawRoundRect(rect, 8f, 8f, bg)
-                        canvas.drawText(block.language.ifBlank { "Snippet" }, marginX + 12f, y + 4f, labelPaint)
-                        y += 18f
-                        for (cl in codeLines) {
-                            ensureSpace(15f)
-                            canvas.drawText(cl, marginX + 12f, y, codePaint)
-                            y += 14f
-                        }
-                        y += 12f
-                    }
-                    is NoteBlock.MathFormula -> {
-                        val readable = LatexMathFormatter.toReadableInline(block.latex)
-                        drawWrapped(readable, headingPaint, marginX + 16f, contentWidth - 32f, 22f)
-                        y += 8f
-                    }
-                    is NoteBlock.Table -> {
-                        val headerLine = block.headers.joinToString("   |   ") { cleanInline(it) }
-                        drawWrapped(headerLine, labelPaint, marginX, contentWidth, 16f)
-                        block.rows.forEach { row ->
-                            drawWrapped(row.joinToString("   |   ") { cleanInline(it) }, bodyPaint, marginX, contentWidth, 16f)
-                        }
-                        y += 10f
-                    }
-                    is NoteBlock.Divider -> {
-                        ensureSpace(16f)
-                        val rule = Paint().apply {
-                            color = Color.parseColor("#D6CFC2")
-                            strokeWidth = 1f
-                        }
-                        canvas.drawLine(marginX, y, pageWidth - marginX, y, rule)
-                        y += 16f
-                    }
-                    is NoteBlock.Image -> {
-                        if (!block.isWebImage || note.webImageMode == NoteWebImageMode.SHOW) {
-                            val imgFile = block.localPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
-                            val bitmap = imgFile?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
-                            if (bitmap != null) {
-                                try {
-                                    val aspect = bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
-                                    val maxH = 260f
-                                    var drawW = contentWidth
-                                    var drawH = drawW * aspect
-                                    if (drawH > maxH) {
-                                        drawH = maxH
-                                        drawW = (drawH / aspect.coerceAtLeast(0.05f)).coerceAtMost(contentWidth)
+                        is NoteBlock.Image -> {
+                            if (!block.isWebImage || note.webImageMode == NoteWebImageMode.SHOW) {
+                                val imgFile = block.localPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
+                                val bitmap = imgFile?.let { decodeSampledBitmap(it.absolutePath, PDF_IMAGE_MAX_EDGE_PX) }
+                                if (bitmap != null) {
+                                    try {
+                                        val aspect = bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1).toFloat()
+                                        val maxH = 260f
+                                        var drawW = contentWidth
+                                        var drawH = drawW * aspect
+                                        if (drawH > maxH) {
+                                            drawH = maxH
+                                            drawW = (drawH / aspect.coerceAtLeast(0.05f)).coerceAtMost(contentWidth)
+                                        }
+                                        ensureSpace(drawH + 28f)
+                                        val left = marginX + (contentWidth - drawW) / 2f
+                                        val dst = RectF(left, y, left + drawW, y + drawH)
+                                        canvas.drawBitmap(bitmap, null, dst, null)
+                                        y += drawH + 14f
+                                        if (block.caption.isNotBlank()) {
+                                            drawWrapped(block.caption, bodyPaint, marginX, contentWidth, 16f)
+                                        }
+                                        y += 8f
+                                    } finally {
+                                        bitmap.recycle()
                                     }
-                                    ensureSpace(drawH + 28f)
-                                    val left = marginX + (contentWidth - drawW) / 2f
-                                    val dst = RectF(left, y, left + drawW, y + drawH)
-                                    canvas.drawBitmap(bitmap, null, dst, null)
-                                    y += drawH + 14f
-                                    if (block.caption.isNotBlank()) {
-                                        drawWrapped(block.caption, bodyPaint, marginX, contentWidth, 16f)
-                                    }
-                                    y += 8f
-                                } finally {
-                                    bitmap.recycle()
+                                } else {
+                                    drawWrapped("[Photo: ${block.caption.ifBlank { "Attached image" }}]", bodyPaint, marginX, contentWidth, 17f)
+                                    y += 6f
                                 }
-                            } else {
-                                drawWrapped("[Photo: ${block.caption.ifBlank { "Attached image" }}]", bodyPaint, marginX, contentWidth, 17f)
-                                y += 6f
                             }
                         }
                     }
                 }
             }
+
+            pdf.finishPage(currentPage)
+
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            // Prune previously exported PDFs so plaintext exports don't accumulate in cache
+            val cutoff = System.currentTimeMillis() - 30 * 60 * 1000L
+            exportDir.listFiles()?.forEach { old ->
+                if (old.isFile && old.lastModified() < cutoff) old.delete()
+            }
+            val safeName = note.title.ifBlank { "BetterNotes" }
+                .replace(RX_SAFE_FILENAME, "")
+                .trim()
+                .replace(' ', '_')
+                .take(40)
+                .ifBlank { "BetterNotes" }
+            val outFile = File(exportDir, "$safeName.pdf")
+            outFile.outputStream().use { pdf.writeTo(it) }
+            outFile
+        } finally {
+            pdf.close()
         }
-
-        pdf.finishPage(currentPage)
-
-        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val safeName = note.title.ifBlank { "BetterNotes" }
-            .replace(Regex("[^a-zA-Z0-9 _-]"), "")
-            .trim()
-            .replace(' ', '_')
-            .take(40)
-            .ifBlank { "BetterNotes" }
-        val outFile = File(exportDir, "$safeName.pdf")
-        outFile.outputStream().use { pdf.writeTo(it) }
-        pdf.close()
-        outFile
     }
+
+    private fun decodeSampledBitmap(path: String, maxEdgePx: Int): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        var w = bounds.outWidth
+        var h = bounds.outHeight
+        while (maxOf(w, h) > maxEdgePx * 2) {
+            sample *= 2
+            w /= 2
+            h /= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample.coerceAtLeast(1)
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        BitmapFactory.decodeFile(path, opts)
+    }.getOrNull()
 
     fun sharePdf(context: Context, pdfFile: File) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
@@ -317,18 +373,18 @@ object NoteExporter {
     }
 
     private fun cleanInline(raw: String): String = raw
-        .replace(Regex("\\*\\*\\*(.*?)\\*\\*\\*"), "$1")
-        .replace(Regex("\\*\\*(.*?)\\*\\*"), "$1")
-        .replace(Regex("__(.*?)__"), "$1")
-        .replace(Regex("~~(.*?)~~"), "$1")
-        .replace(Regex("==(.*?)=="), "$1")
-        .replace(Regex("\\*([^\\s*](?:[^*\n]*?[^\\s*])?)\\*"), "$1")
-        .replace(Regex("`([^`]+)`"), "$1")
-        .replace(Regex("\\[([^]]+)]\\([^)]+\\)"), "$1")
-        .replace(Regex("\\\\\\((.+?)\\\\\\)")) { LatexMathFormatter.toReadableInline(it.groupValues[1]) }
-        .replace(Regex("\\$([^\\s$\\n](?:[^$\\n]*?[^\\s$\\n])?)\\$")) { m ->
+        .replace(RX_BOLD_ITALIC, "$1")
+        .replace(RX_BOLD, "$1")
+        .replace(RX_BOLD_UNDER, "$1")
+        .replace(RX_STRIKE, "$1")
+        .replace(RX_HIGHLIGHT, "$1")
+        .replace(RX_ITALIC, "$1")
+        .replace(RX_INLINE_CODE, "$1")
+        .replace(RX_LINK, "$1")
+        .replace(RX_PAREN_MATH) { LatexMathFormatter.toReadableInline(it.groupValues[1]) }
+        .replace(RX_DOLLAR_MATH) { m ->
             val inner = m.groupValues[1]
-            if (Regex("^\\d[\\d,.]*\\s+[a-zA-Z]").containsMatchIn(inner)) m.value
+            if (RX_CURRENCY_GUARD.containsMatchIn(inner)) m.value
             else LatexMathFormatter.toReadableInline(inner)
         }
 

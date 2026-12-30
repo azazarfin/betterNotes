@@ -3,7 +3,9 @@ services:
     build: .
     container_name: betternotes-sync
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
+    environment:
+      - TRUST_PROXY=true
     volumes:
       - betternotes_data:/data
     restart: unless-stopped

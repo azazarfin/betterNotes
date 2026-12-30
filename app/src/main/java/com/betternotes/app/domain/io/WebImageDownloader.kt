@@ -12,25 +12,58 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
- * Downloads remote web images referenced in pasted AI notes or Markdown files
+ * Downloads remote HTTPS web images referenced in pasted AI notes or Markdown files
  * and caches them locally inside app-private storage so notes remain fast and
  * readable offline even if upstream CDN URLs later expire.
+ *
+ * Security hardening:
+ * - HTTPS only (blocks cleartext http:// and HTTPS->HTTP downgrade redirects).
+ * - Blocks SSRF / local-network probing by filtering loopback, RFC1918 private,
+ *   link-local, CGNAT, multicast, and IPv6 ULA addresses during DNS resolution.
  */
 class WebImageDownloader(private val context: Context) {
+
+    private val publicOnlyDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val resolved = Dns.SYSTEM.lookup(hostname)
+            val safe = resolved.filter { !isDisallowedAddress(it) }
+            if (safe.isEmpty()) {
+                throw IOException("Blocked image request to private or local network address.")
+            }
+            return safe
+        }
+    }
+
+    private val httpsOnlyInterceptor = Interceptor { chain ->
+        val req = chain.request()
+        if (!req.url.isHttps) {
+            throw IOException("Only HTTPS web images are allowed.")
+        }
+        chain.proceed(req)
+    }
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
-        .followSslRedirects(true)
+        .followSslRedirects(false)
+        .dns(publicOnlyDns)
+        .addNetworkInterceptor(httpsOnlyInterceptor)
         .build()
 
     private val cacheDir: File
@@ -50,10 +83,9 @@ class WebImageDownloader(private val context: Context) {
 
     suspend fun downloadToLocalFile(url: String): Result<String> = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
-        if (!trimmed.startsWith("https://", ignoreCase = true) &&
-            !trimmed.startsWith("http://", ignoreCase = true)
-        ) {
-            return@withContext Result.failure(IllegalArgumentException("Unsupported image link"))
+        val parsedUrl = trimmed.toHttpUrlOrNull()
+        if (parsedUrl == null || !parsedUrl.isHttps) {
+            return@withContext Result.failure(IllegalArgumentException("Only secure HTTPS image links are supported"))
         }
 
         findCachedFile(trimmed)?.let { cached ->
@@ -62,7 +94,7 @@ class WebImageDownloader(private val context: Context) {
 
         runCatching {
             val request = Request.Builder()
-                .url(trimmed)
+                .url(parsedUrl)
                 .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
                 .header("User-Agent", USER_AGENT)
                 .get()
@@ -205,5 +237,32 @@ class WebImageDownloader(private val context: Context) {
         private val SUPPORTED_EXTS = listOf("jpg", "png", "webp")
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) BetterNotes/1.0 Mobile Safari/537.36"
+
+        internal fun isDisallowedAddress(addr: InetAddress): Boolean {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return true
+            }
+            val bytes = addr.address
+            if (addr is Inet4Address && bytes.size == 4) {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 192.0.0.0/24, 198.18.0.0/15 (benchmark), 240.0.0.0/4
+                if (b0 == 0) return true
+                if (b0 == 100 && b1 in 64..127) return true
+                if (b0 == 198 && (b1 == 18 || b1 == 19)) return true
+                if (b0 >= 240) return true
+            }
+            if (addr is Inet6Address && bytes.size == 16) {
+                val b0 = bytes[0].toInt() and 0xFF
+                // Unique Local Addresses fc00::/7
+                if ((b0 and 0xFE) == 0xFC) return true
+            }
+            return false
+        }
     }
 }
